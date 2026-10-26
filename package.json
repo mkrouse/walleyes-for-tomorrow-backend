@@ -1,0 +1,6 @@
+{
+  "name": "green-bay-chapter-api", "private": true, "version": "1.0.0",
+  "type": "module", "main": "src/index.js", "engines": {"node": "22.x"},
+  "scripts": {"test": "node --test test/*.test.js"},
+  "dependencies": {"@azure/functions": "^4.7.0", "@azure/cosmos": "^4.3.0"}
+}
