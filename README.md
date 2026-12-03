@@ -19,7 +19,7 @@ These are Static Web App application settings, all set by Terraform:
 
 | Setting | Purpose |
 | --- | --- |
-| `PUBLIC_ORIGIN` | Exact site origin, e.g. `https://greenbaywalleyesfortomorrow.com` |
+| `PUBLIC_ORIGIN` | Exact site origin, e.g. `https://greenbaywalleyesfortomorrow.org` |
 | `CONTACT_INBOX` | Where form emails go |
 | `MAIL_SENDER`, `ACS_CONNECTION_STRING` | Azure Communication Services email |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | Spam protection |
