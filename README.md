@@ -1,4 +1,4 @@
-# Walleyes for Tomorrow – Green Bay Chapter: API
+# Walleyes For Tomorrow Bay of Green Bay Chapter: API
 
 Two small Node 22 Azure Functions that run as the **managed API** of the chapter's Azure Static Web App (Free plan). There is no database, and nothing is stored.
 
