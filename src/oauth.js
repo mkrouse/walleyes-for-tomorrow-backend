@@ -11,16 +11,21 @@ function configured(env) {
   return Boolean(env.GITHUB_OAUTH_CLIENT_ID && env.GITHUB_OAUTH_CLIENT_SECRET && env.PUBLIC_ORIGIN);
 }
 
-function html(status, body, headers = {}) {
+// Azure Functions v4 drops Set-Cookie passed in `headers`; cookies must go in `cookies`.
+const stateCookie = (value, maxAge) => ({
+  name: STATE_COOKIE, value, path: '/api/callback', maxAge, httpOnly: true, secure: true, sameSite: 'Lax'
+});
+
+function html(status, body, cookies = []) {
   return {
     status,
     body,
+    cookies,
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'",
-      ...headers
+      'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'"
     }
   };
 }
@@ -74,11 +79,8 @@ export function authHandler(env = process.env) {
     }).toString();
     return {
       status: 302,
-      headers: {
-        Location: authorize.href,
-        'Cache-Control': 'no-store',
-        'Set-Cookie': `${STATE_COOKIE}=${state}; Path=/api/callback; Max-Age=600; HttpOnly; Secure; SameSite=Lax`
-      }
+      headers: { Location: authorize.href, 'Cache-Control': 'no-store' },
+      cookies: [stateCookie(state, 600)]
     };
   };
 }
@@ -87,7 +89,7 @@ export function callbackHandler(env = process.env, request = fetch) {
   return async (req) => {
     if (!configured(env)) return html(503, '<p>Editor sign-in is not configured yet.</p>');
     const origin = new URL(env.PUBLIC_ORIGIN).origin;
-    const clear = { 'Set-Cookie': `${STATE_COOKIE}=; Path=/api/callback; Max-Age=0; HttpOnly; Secure; SameSite=Lax` };
+    const clear = [stateCookie('', 0)];
     const url = new URL(req.url);
     const code = url.searchParams.get('code');
     if (!code || !sameSecret(url.searchParams.get('state'), cookie(req, STATE_COOKIE))) {

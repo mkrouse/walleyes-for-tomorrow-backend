@@ -18,7 +18,8 @@ test('auth redirects to GitHub with state cookie and fixed callback', async () =
   assert.equal(location.searchParams.get('scope'), 'repo');
   const state = location.searchParams.get('state');
   assert.ok(state.length >= 32);
-  assert.match(res.headers['Set-Cookie'], new RegExp(`decap_oauth_state=${state};.*HttpOnly; Secure`));
+  assert.equal(res.headers['Set-Cookie'], undefined); // Functions v4 would drop it
+  assert.deepEqual(res.cookies, [{ name: 'decap_oauth_state', value: state, path: '/api/callback', maxAge: 600, httpOnly: true, secure: true, sameSite: 'Lax' }]);
 });
 
 test('auth ignores unexpected scopes', async () => {
@@ -45,7 +46,7 @@ test('callback exchanges the code and posts the token only to PUBLIC_ORIGIN', as
   assert.match(res.body, /gho_test/);
   assert.match(res.body, /var origin = "https:\/\/chapter.example"/);
   assert.doesNotMatch(res.body, /postMessage\(message, '\*'\)/);
-  assert.match(res.headers['Set-Cookie'], /Max-Age=0/);
+  assert.equal(res.cookies[0].maxAge, 0);
 });
 
 test('callback reports GitHub errors to the editor', async () => {
