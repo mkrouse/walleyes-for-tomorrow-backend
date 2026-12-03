@@ -8,6 +8,13 @@
     "PUBLIC_ORIGIN": "https://your-domain.example",
     "SIGNUPS_ENABLED": "false",
     "TURNSTILE_SITE_KEY": "",
-    "TURNSTILE_SECRET_KEY": ""
+    "TURNSTILE_SECRET_KEY": "",
+    "ANALYTICS_ENABLED": "false",
+    "INQUIRIES_ENABLED": "false",
+    "CLARITY_PROJECT_ID": "",
+    "NEWSLETTER_PROVIDER": "",
+    "BREVO_API_KEY": "",
+    "BREVO_LIST_ID": "",
+    "BREVO_DOI_TEMPLATE_ID": ""
   }
 }
