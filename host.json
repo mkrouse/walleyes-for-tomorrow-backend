@@ -3,15 +3,7 @@
   "logging": {
     "logLevel": {
       "default": "Warning",
-      "Host.Results": "Warning",
       "Function": "Warning"
-    },
-    "applicationInsights": {
-      "samplingSettings": {
-        "isEnabled": true,
-        "maxTelemetryItemsPerSecond": 1
-      },
-      "enableLiveMetricsFilters": true
     }
   }
 }

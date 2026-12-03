@@ -1,26 +1,43 @@
-import {test} from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import {subscriber,member,isAdmin,sameOrigin} from '../src/validation.js';
-test('newsletter requires explicit consent and validates email',()=>{
-  assert.throws(()=>subscriber({email:'test@example.org',consent:false}));
-  assert.throws(()=>subscriber({email:'not-an-email',consent:true}));
-  assert.throws(()=>subscriber({email:'test@example.org',consent:true,website:'bot'}));
-  const a=subscriber({email:' TEST@example.org ',consent:true}),b=subscriber({email:'test@example.org',consent:true});
-  assert.equal(a.id,b.id);assert.equal(a.status,'pending_activation');assert.equal(a.email,'test@example.org');
+import { submission, emailBody, sameOrigin } from '../src/validation.js';
+
+const base = { name: 'Pat Angler', email: 'pat@example.org', message: 'Hello chapter' };
+
+test('accepts a valid contact submission and trims fields', () => {
+  const s = submission({ ...base, name: '  Pat Angler ' });
+  assert.equal(s.type, 'contact');
+  assert.equal(s.name, 'Pat Angler');
+  assert.equal(s.interests, '');
 });
-test('member status is separate from newsletter consent',()=>{
-  const m=member({email:'person@example.org',firstName:'Pat',lastName:'Lake',status:'interested'});
-  assert.equal(m.kind,'member');assert.equal(m.consent,undefined);
-  assert.throws(()=>member({email:'person@example.org',firstName:'Pat',lastName:'Lake',status:'admin'}));
+
+test('contact needs a message; volunteer does not', () => {
+  assert.throws(() => submission({ ...base, message: '' }), /Message is required/);
+  assert.equal(submission({ ...base, type: 'volunteer', message: '', interests: 'Habitat workdays' }).interests, 'Habitat workdays');
 });
-test('missing and ordinary authenticated identities are not administrators',()=>{
-  const encode=v=>Buffer.from(JSON.stringify(v)).toString('base64');
-  assert.equal(isAdmin(),false);assert.equal(isAdmin('invalid'),false);
-  assert.equal(isAdmin(encode({userId:'1',userRoles:['authenticated']})),false);
-  assert.equal(isAdmin(encode({userId:'1',userRoles:['chapter-admin']})),true);
+
+test('rejects bad email, unknown types, honeypot and header injection', () => {
+  assert.throws(() => submission({ ...base, email: 'nope' }), /valid email/);
+  assert.throws(() => submission({ ...base, email: 'a@b.com\nBcc: x@y.com' }), /valid email/);
+  assert.throws(() => submission({ ...base, type: 'newsletter' }), /Unknown form/);
+  assert.throws(() => submission({ ...base, website: 'http://spam' }), /Unable/);
+  assert.throws(() => submission({ ...base, name: 'Pat\r\nBcc: x' }), /name/);
 });
-test('mutation origin requires configured exact origin',()=>{
-  assert.equal(sameOrigin(null,'https://chapter.org'),false);
-  assert.equal(sameOrigin('https://chapter.org.evil.com','https://chapter.org'),false);
-  assert.equal(sameOrigin('https://chapter.org','https://chapter.org'),true);
+
+test('message keeps newlines but enforces length', () => {
+  assert.equal(submission({ ...base, message: 'one\ntwo' }).message, 'one\ntwo');
+  assert.throws(() => submission({ ...base, message: 'x'.repeat(4001) }), /under 4000/);
+});
+
+test('email body lists filled fields only', () => {
+  const body = emailBody(submission({ ...base, phone: '920-555-0100' }), new Date('2027-01-01T00:00:00Z'));
+  assert.match(body, /Phone: 920-555-0100/);
+  assert.doesNotMatch(body, /Interests:/);
+  assert.match(body, /2027-01-01T00:00:00.000Z/);
+});
+
+test('sameOrigin compares full origins', () => {
+  assert.equal(sameOrigin('https://site.example', 'https://site.example/'), true);
+  assert.equal(sameOrigin('https://evil.example', 'https://site.example'), false);
+  assert.equal(sameOrigin(null, 'https://site.example'), false);
 });
