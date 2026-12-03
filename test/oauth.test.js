@@ -1,25 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { authHandler, callbackHandler, resultPage } from '../src/oauth.js';
+import { authHandler, callbackHandler, resultPage, makeState, validState } from '../src/oauth.js';
 
 const env = { GITHUB_OAUTH_CLIENT_ID: 'client-id', GITHUB_OAUTH_CLIENT_SECRET: 'test-secret', PUBLIC_ORIGIN: 'https://chapter.example' };
-const get = (path, cookie) => new Request(`https://chapter.example${path}`, { headers: cookie ? { cookie } : {} });
+const get = (path) => new Request(`https://chapter.example${path}`);
+const ok = () => encodeURIComponent(makeState(env));
 
 test('auth is closed until configured', async () => {
   assert.equal((await authHandler({})(get('/api/auth'))).status, 503);
 });
 
-test('auth redirects to GitHub with state cookie and fixed callback', async () => {
+test('auth redirects to GitHub with a signed state and fixed callback', async () => {
   const res = await authHandler(env)(get('/api/auth?provider=github&scope=repo'));
   assert.equal(res.status, 302);
   const location = new URL(res.headers.Location);
   assert.equal(location.origin + location.pathname, 'https://github.com/login/oauth/authorize');
   assert.equal(location.searchParams.get('redirect_uri'), 'https://chapter.example/api/callback');
   assert.equal(location.searchParams.get('scope'), 'repo');
-  const state = location.searchParams.get('state');
-  assert.ok(state.length >= 32);
-  assert.equal(res.headers['Set-Cookie'], undefined); // Functions v4 would drop it
-  assert.deepEqual(res.cookies, [{ name: 'decap_oauth_state', value: state, path: '/api/callback', maxAge: 600, httpOnly: true, secure: true, sameSite: 'Lax' }]);
+  assert.equal(validState(location.searchParams.get('state'), env), true);
 });
 
 test('auth ignores unexpected scopes', async () => {
@@ -30,15 +28,19 @@ test('auth ignores unexpected scopes', async () => {
 test('callback rejects a missing or mismatched state without calling GitHub', async () => {
   let called = false;
   const request = async () => { called = true; };
+  assert.equal((await callbackHandler(env, request)(get('/api/callback?code=c'))).status, 400);
   assert.equal((await callbackHandler(env, request)(get('/api/callback?code=c&state=abc'))).status, 400);
-  assert.equal((await callbackHandler(env, request)(get('/api/callback?code=c&state=abc', 'decap_oauth_state=xyz'))).status, 400);
+  const forged = makeState({ GITHUB_OAUTH_CLIENT_SECRET: 'other-secret' });
+  assert.equal((await callbackHandler(env, request)(get(`/api/callback?code=c&state=${encodeURIComponent(forged)}`))).status, 400);
+  const expired = makeState(env, Date.now() - 11 * 60 * 1000);
+  assert.equal((await callbackHandler(env, request)(get(`/api/callback?code=c&state=${encodeURIComponent(expired)}`))).status, 400);
   assert.equal(called, false);
 });
 
 test('callback exchanges the code and posts the token only to PUBLIC_ORIGIN', async () => {
   let sent;
   const request = async (url, init) => { sent = { url, body: JSON.parse(init.body) }; return { json: async () => ({ access_token: 'gho_test' }) }; };
-  const res = await callbackHandler(env, request)(get('/api/callback?code=c0de&state=abc', 'decap_oauth_state=abc'));
+  const res = await callbackHandler(env, request)(get(`/api/callback?code=c0de&state=${ok()}`));
   assert.equal(res.status, 200);
   assert.equal(sent.url, 'https://github.com/login/oauth/access_token');
   assert.equal(sent.body.code, 'c0de');
@@ -46,12 +48,11 @@ test('callback exchanges the code and posts the token only to PUBLIC_ORIGIN', as
   assert.match(res.body, /gho_test/);
   assert.match(res.body, /var origin = "https:\/\/chapter.example"/);
   assert.doesNotMatch(res.body, /postMessage\(message, '\*'\)/);
-  assert.equal(res.cookies[0].maxAge, 0);
 });
 
 test('callback reports GitHub errors to the editor', async () => {
   const request = async () => ({ json: async () => ({ error: 'bad_verification_code' }) });
-  const res = await callbackHandler(env, request)(get('/api/callback?code=c&state=abc', 'decap_oauth_state=abc'));
+  const res = await callbackHandler(env, request)(get(`/api/callback?code=c&state=${ok()}`));
   assert.equal(res.status, 502);
   assert.match(res.body, /authorization:github:error:/);
 });

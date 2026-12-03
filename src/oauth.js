@@ -1,26 +1,42 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 // GitHub OAuth handshake for Decap CMS ("external OAuth client").
 // Decap opens a popup at /api/auth; GitHub redirects back to /api/callback,
 // which hands the token to the /admin window with postMessage.
+//
+// The OAuth `state` is signed and time-limited instead of kept in a cookie: the
+// Static Web Apps proxy does not pass Set-Cookie from managed functions through.
 
-const STATE_COOKIE = 'decap_oauth_state';
+const STATE_TTL_MS = 10 * 60 * 1000;
 const SCOPES = new Set(['repo', 'public_repo']);
 
 function configured(env) {
   return Boolean(env.GITHUB_OAUTH_CLIENT_ID && env.GITHUB_OAUTH_CLIENT_SECRET && env.PUBLIC_ORIGIN);
 }
 
-// Azure Functions v4 drops Set-Cookie passed in `headers`; cookies must go in `cookies`.
-const stateCookie = (value, maxAge) => ({
-  name: STATE_COOKIE, value, path: '/api/callback', maxAge, httpOnly: true, secure: true, sameSite: 'Lax'
-});
+const sign = (data, secret) => createHmac('sha256', secret).update(data).digest('base64url');
 
-function html(status, body, cookies = []) {
+export function makeState(env, now = Date.now()) {
+  const data = `${now + STATE_TTL_MS}.${randomBytes(16).toString('base64url')}`;
+  return `${data}.${sign(data, env.GITHUB_OAUTH_CLIENT_SECRET)}`;
+}
+
+export function validState(state, env, now = Date.now()) {
+  if (typeof state !== 'string' || state.length > 200) return false;
+  const i = state.lastIndexOf('.');
+  if (i < 0) return false;
+  const data = state.slice(0, i);
+  const expected = Buffer.from(sign(data, env.GITHUB_OAUTH_CLIENT_SECRET));
+  const given = Buffer.from(state.slice(i + 1));
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return false;
+  const expires = Number(data.split('.')[0]);
+  return Number.isFinite(expires) && now <= expires;
+}
+
+function html(status, body) {
   return {
     status,
     body,
-    cookies,
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -28,19 +44,6 @@ function html(status, body, cookies = []) {
       'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'"
     }
   };
-}
-
-function cookie(req, name) {
-  for (const part of (req.headers.get('cookie') || '').split(';')) {
-    const [k, ...v] = part.trim().split('=');
-    if (k === name) return v.join('=');
-  }
-  return '';
-}
-
-function sameSecret(a, b) {
-  const x = Buffer.from(a || ''), y = Buffer.from(b || '');
-  return x.length > 0 && x.length === y.length && timingSafeEqual(x, y);
 }
 
 // The page posts exactly one message to the opener, and only to PUBLIC_ORIGIN.
@@ -69,7 +72,7 @@ export function authHandler(env = process.env) {
     if (!configured(env)) return html(503, '<p>Editor sign-in is not configured yet.</p>');
     const url = new URL(req.url);
     const scope = SCOPES.has(url.searchParams.get('scope')) ? url.searchParams.get('scope') : 'repo';
-    const state = randomBytes(24).toString('base64url');
+    const state = makeState(env);
     const authorize = new URL('https://github.com/login/oauth/authorize');
     authorize.search = new URLSearchParams({
       client_id: env.GITHUB_OAUTH_CLIENT_ID,
@@ -79,8 +82,7 @@ export function authHandler(env = process.env) {
     }).toString();
     return {
       status: 302,
-      headers: { Location: authorize.href, 'Cache-Control': 'no-store' },
-      cookies: [stateCookie(state, 600)]
+      headers: { Location: authorize.href, 'Cache-Control': 'no-store' }
     };
   };
 }
@@ -89,11 +91,10 @@ export function callbackHandler(env = process.env, request = fetch) {
   return async (req) => {
     if (!configured(env)) return html(503, '<p>Editor sign-in is not configured yet.</p>');
     const origin = new URL(env.PUBLIC_ORIGIN).origin;
-    const clear = [stateCookie('', 0)];
     const url = new URL(req.url);
     const code = url.searchParams.get('code');
-    if (!code || !sameSecret(url.searchParams.get('state'), cookie(req, STATE_COOKIE))) {
-      return html(400, resultPage('error', { message: 'Sign-in expired. Close this window and try again.' }, origin), clear);
+    if (!code || !validState(url.searchParams.get('state'), env)) {
+      return html(400, resultPage('error', { message: 'Sign-in expired. Close this window and try again.' }, origin));
     }
     try {
       const response = await request('https://github.com/login/oauth/access_token', {
@@ -109,9 +110,9 @@ export function callbackHandler(env = process.env, request = fetch) {
       });
       const data = await response.json();
       if (!data.access_token) throw new Error(data.error || 'no token');
-      return html(200, resultPage('success', { token: data.access_token, provider: 'github' }, origin), clear);
+      return html(200, resultPage('success', { token: data.access_token, provider: 'github' }, origin));
     } catch {
-      return html(502, resultPage('error', { message: 'GitHub sign-in failed. Close this window and try again.' }, origin), clear);
+      return html(502, resultPage('error', { message: 'GitHub sign-in failed. Close this window and try again.' }, origin));
     }
   };
 }
