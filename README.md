@@ -1,6 +1,6 @@
 # Walleyes For Tomorrow Bay of Green Bay Chapter: API
 
-Two small Node 22 Azure Functions that run as the **managed API** of the chapter's Azure Static Web App (Free plan). There is no database, and nothing is stored.
+Small Node 22 Azure Functions that run as the **managed API** of the chapter's Azure Static Web App (Free plan). The contact form and CMS sign-in store nothing. Banquet ticket orders are stored in Azure Table Storage.
 
 | Route | What it does |
 | --- | --- |
@@ -8,6 +8,20 @@ Two small Node 22 Azure Functions that run as the **managed API** of the chapter
 | `GET /api/contact-config` | Tells the browser whether the form is open and gives it the Turnstile site key. |
 | `GET /api/auth` | Starts GitHub sign-in for Decap CMS, with a state cookie. |
 | `GET /api/callback` | Finishes GitHub sign-in and hands the token to `/admin` with `postMessage`, restricted to `PUBLIC_ORIGIN`. |
+| `GET /api/tickets/availability` | Whether online banquet sales are open, and how many seats are left. |
+| `POST /api/tickets/checkout` | Order page: checks Turnstile, holds the seats for 45 minutes, saves the order and returns a Square checkout link. |
+| `POST /api/square-webhook` | Square calls this when a payment completes or is refunded. Verifies Square's signature, marks the order paid, gives every seat a ticket number (WFT27-001...) and emails the buyer and the chapter. |
+| `GET /api/tickets/order?id=` | The thank-you page: order status and ticket numbers. The random order id is the only key. |
+| `GET /api/tickets/roster` | Board only: every order, or `?format=csv` for a one-row-per-seat roster. |
+| `POST /api/tickets/manual` | Board only: record a cash, in-person Square or complimentary order so it counts toward the seat cap. |
+
+## Banquet tickets
+
+Packages, prices, the seat cap (`seatCapacity`) and the order deadline come from the website's `src/content/settings/banquet.json`, edited in `/admin`. The website's deploy workflow copies it to `api/banquet.json`. Prices are never taken from the browser.
+
+- **Seat cap.** One inventory row holds seats sold, active 45-minute holds and the next ticket number. Every change uses the row's ETag, so simultaneous buyers can't oversell. When a hold expires its Square link is deleted. Gun Board packages take no seat.
+- **Board access.** Roster calls send the GitHub token Decap stores after `/admin` sign-in. It must have push access to `TICKETS_ADMIN_REPO` (default `mkrouse/walleyes-for-tomorrow`).
+- **Square setup.** In the Square Developer Console, create an application on the chapter's account. Copy its production access token and the location id. Under Webhooks, add a subscription to `<PUBLIC_ORIGIN>/api/square-webhook` for `payment.created`, `payment.updated`, `refund.created` and `refund.updated`, and copy its signature key. Try it end to end with `SQUARE_ENVIRONMENT=sandbox` and sandbox credentials first.
 
 Related repositories:
 - [walleyes-for-tomorrow](https://github.com/mkrouse/walleyes-for-tomorrow): the website. Its deploy workflow checks out this repo into `api/` and uploads both together.
@@ -24,8 +38,13 @@ These are Static Web App application settings, all set by Terraform:
 | `MAIL_SENDER`, `ACS_CONNECTION_STRING` | Azure Communication Services email |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | Spam protection |
 | `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` | GitHub OAuth app for Decap. Set its callback URL to `<PUBLIC_ORIGIN>/api/callback`. |
+| `TICKETS_STORAGE_CONNECTION` | Storage account for ticket orders |
+| `SQUARE_ACCESS_TOKEN`, `SQUARE_LOCATION_ID` | Square application credentials (creates checkout links, reads orders) |
+| `SQUARE_WEBHOOK_SIGNATURE_KEY` | From the Square webhook subscription |
+| `SQUARE_ENVIRONMENT` | `production` (default) or `sandbox`. In sandbox, orders go to separate `sandbox*` tables and are accepted before the banquet is On sale, so the board can test with Square test cards. |
+| `TICKETS_NOTIFY` | Optional: who gets a copy of each order. Defaults to `CONTACT_INBOX`. |
 
-The form stays closed (HTTP 503, with a friendly message on the page) until all the form settings are present. Sign-in stays closed until the OAuth settings are present. Never commit `local.settings.json` or real keys: **this repository is public.**
+The form stays closed (HTTP 503, with a friendly message on the page) until all the form settings are present. Sign-in stays closed until the OAuth settings are present. Online ticket sales stay closed until the ticket and Square settings are present and the banquet is set to On sale. Never commit `local.settings.json` or real keys: **this repository is public.**
 
 ## Deployment
 
