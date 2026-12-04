@@ -1,0 +1,309 @@
+// HTTP handlers for banquet ticket sales. Routes are registered in src/index.js.
+import { createHash } from 'node:crypto';
+import { line, paragraph, emailAddress, sameOrigin } from '../validation.js';
+import { verifyTurnstile, sendWithAcs } from '../contact.js';
+import { loadCatalog, salesOpen, packageOpen, priceOrder } from './catalog.js';
+import { tableStore } from './store.js';
+import { squareClient, validSignature } from './square.js';
+import {
+  SoldOut, newOrderId, holdSeats, setHoldLink, releaseHold, confirmPaid, markRefunded, markExpired,
+  seatsLeft, ticketPrefix, parseGuests, ticketsFor, rosterCsv, summary
+} from './orders.js';
+import { confirmationEmail, chapterNotice } from './email.js';
+
+const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+const reply = (status, body) => ({ status, jsonBody: body, headers });
+
+export function ticketsConfigured(env) {
+  return Boolean(env.PUBLIC_ORIGIN && env.TICKETS_STORAGE_CONNECTION && env.SQUARE_ACCESS_TOKEN && env.SQUARE_LOCATION_ID && env.TURNSTILE_SECRET_KEY);
+}
+
+let defaultStore;
+function deps(overrides) {
+  const env = overrides.env ?? process.env;
+  return {
+    env,
+    catalog: overrides.catalog ?? (() => loadCatalog()),
+    store: overrides.store ?? (() => (defaultStore ??= tableStore(env.TICKETS_STORAGE_CONNECTION))),
+    square: overrides.square ?? squareClient(env, overrides.request),
+    send: overrides.send ?? sendWithAcs,
+    request: overrides.request ?? fetch,
+    now: overrides.now ?? (() => Date.now())
+  };
+}
+
+const value = (x) => (typeof x === 'function' ? x() : x);
+
+async function readJson(req, max = 16384) {
+  if (!(req.headers.get('content-type') || '').startsWith('application/json')) throw new Error('Send JSON.');
+  const raw = await req.text();
+  if (Buffer.byteLength(raw) > max) throw new Error('Request too large.');
+  return JSON.parse(raw);
+}
+
+function buyerFrom(body) {
+  const b = body?.buyer ?? {};
+  return {
+    name: line(b.name, 'Name', 100, true),
+    company: line(b.company, 'Company', 120),
+    email: emailAddress(b.email),
+    phone: line(b.phone, 'Phone', 40, true),
+    address: line(b.address, 'Address', 200)
+  };
+}
+
+/** Closes Square links whose seat holds ran out, so nobody can pay for a released seat. */
+async function closeExpired(d, store, expired, context) {
+  const ids = Object.keys(expired ?? {});
+  if (!ids.length) return;
+  for (const h of Object.values(expired)) if (h.linkId) await d.square.deletePaymentLink(h.linkId).catch((e) => context?.warn?.('delete link failed', e.message));
+  await markExpired(store, ids).catch((e) => context?.warn?.('mark expired failed', e.message));
+}
+
+// GET /api/tickets/availability
+export function availabilityHandler(o = {}) {
+  const d = deps(o);
+  return async (_req, context) => {
+    const catalog = value(d.catalog);
+    const now = d.now();
+    const open = ticketsConfigured(d.env) && salesOpen(catalog, new Date(now));
+    let left = null;
+    if (open) {
+      try { left = seatsLeft((await value(d.store).getInventory()).doc, catalog.capacity, now); }
+      catch (e) { context?.error?.('inventory read failed', e.message); return reply(503, { open: false, error: 'Ticket sales are briefly unavailable. Please try again shortly.' }); }
+    }
+    return reply(200, {
+      open: open && left > 0,
+      soldOut: open && left === 0,
+      capacity: catalog.capacity,
+      seatsLeft: left,
+      packages: [...catalog.packages.values()].map((p) => ({ id: p.id, seats: p.seats, available: open && packageOpen(p, new Date(now)) && (left ?? 0) >= p.seats }))
+    });
+  };
+}
+
+// POST /api/tickets/checkout { items: {id: qty}, buyer: {...}, guests, notes, token }
+// Holds the seats, records the order and returns the Square checkout URL.
+export function checkoutHandler(o = {}) {
+  const d = deps(o);
+  return async (req, context) => {
+    const { env } = d;
+    const catalog = value(d.catalog);
+    const now = d.now();
+    if (!ticketsConfigured(env) || !salesOpen(catalog, new Date(now))) return reply(503, { error: 'Online ticket sales are closed.' });
+    if (!sameOrigin(req.headers.get('origin'), env.PUBLIC_ORIGIN)) return reply(403, { error: 'Request not allowed.' });
+
+    let body, buyer, priced, guests, notes;
+    try {
+      body = await readJson(req);
+      if (body.website) throw new Error('Unable to accept this order.'); // honeypot
+      buyer = buyerFrom(body);
+      priced = priceOrder(catalog, body.items, new Date(now));
+      guests = parseGuests(paragraph(body.guests, 'Guest names', 3000));
+      notes = paragraph(body.notes, 'Notes', 1000);
+    } catch (error) {
+      return reply(400, { error: error instanceof SyntaxError ? 'Send the order form.' : error.message });
+    }
+
+    try {
+      if (!await verifyTurnstile(body.token, 'tickets', env, d.request)) return reply(400, { error: 'Please complete the verification again.' });
+    } catch {
+      return reply(502, { error: 'Verification is unavailable right now. Please try again shortly.' });
+    }
+
+    const store = value(d.store);
+    const id = newOrderId();
+    let expired;
+    try { ({ expired } = await holdSeats(store, { orderId: id, seats: priced.seats, capacity: catalog.capacity, now })); }
+    catch (error) {
+      if (error instanceof SoldOut) return reply(409, { error: error.message, seatsLeft: error.seatsLeft });
+      context?.error?.('hold failed', error.message);
+      return reply(503, { error: 'Ticket sales are briefly unavailable. Please try again shortly.' });
+    }
+
+    const order = {
+      id, status: 'pending', source: 'online', createdAt: new Date(now).toISOString(),
+      buyer, guests, notes, lines: priced.lines, seats: priced.seats, totalCents: priced.totalCents
+    };
+    try {
+      await store.putOrder(order);
+      const link = await d.square.createPaymentLink(order, {
+        redirectUrl: `${env.PUBLIC_ORIGIN}/banquet/thanks/?order=${id}`,
+        supportEmail: env.CONTACT_INBOX
+      });
+      Object.assign(order, { paymentLinkId: link.id, squareOrderId: link.squareOrderId });
+      await store.putOrder(order);
+      await setHoldLink(store, id, link.id);
+      await closeExpired(d, store, expired, context);
+      return reply(200, { url: link.url, order: id });
+    } catch (error) {
+      context?.error?.('checkout failed', error.message);
+      await releaseHold(store, id).catch(() => {});
+      await store.putOrder({ ...order, status: 'cancelled' }).catch(() => {});
+      return reply(502, { error: 'We could not start the Square checkout. Please try again in a minute.' });
+    }
+  };
+}
+
+// POST /api/square-webhook  (payment.created, payment.updated, refund.created, refund.updated)
+export function webhookHandler(o = {}) {
+  const d = deps(o);
+  return async (req, context) => {
+    const { env } = d;
+    const raw = await req.text();
+    const url = env.SQUARE_WEBHOOK_URL || `${env.PUBLIC_ORIGIN}/api/square-webhook`;
+    if (!validSignature(raw, req.headers.get('x-square-hmacsha256-signature'), { key: env.SQUARE_WEBHOOK_SIGNATURE_KEY, url })) {
+      return { status: 401, headers };
+    }
+    let event;
+    try { event = JSON.parse(raw); } catch { return { status: 400, headers }; }
+    const catalog = value(d.catalog);
+    const store = value(d.store);
+    const prefix = ticketPrefix(catalog.date);
+
+    try {
+      if (event.type === 'payment.created' || event.type === 'payment.updated') {
+        const payment = event.data?.object?.payment;
+        if (payment?.status !== 'COMPLETED' || !payment.order_id) return { status: 200, headers };
+        const squareOrder = await d.square.getOrder(payment.order_id);
+        const orderId = squareOrder?.reference_id;
+        if (!orderId) return { status: 200, headers }; // a sale that isn't a banquet order, e.g. a donation
+        const { order, newlyPaid } = await confirmPaid(store, orderId, { capacity: catalog.capacity, paymentId: payment.id, amountCents: payment.amount_money?.amount, now: d.now() });
+        if (order && newlyPaid) await notify(d, order, catalog, prefix, context);
+      } else if (event.type === 'refund.created' || event.type === 'refund.updated') {
+        const refund = event.data?.object?.refund;
+        if (refund?.status !== 'COMPLETED' || !refund.payment_id) return { status: 200, headers };
+        const payment = await d.square.getPayment(refund.payment_id);
+        const squareOrder = payment?.order_id && await d.square.getOrder(payment.order_id);
+        if (squareOrder?.reference_id) await markRefunded(store, squareOrder.reference_id, { refundedCents: payment.refunded_money?.amount ?? 0, now: d.now() });
+      }
+    } catch (error) {
+      context?.error?.('webhook failed', error.message);
+      return { status: 500, headers }; // Square retries
+    }
+    return { status: 200, headers };
+  };
+}
+
+async function notify(d, order, catalog, prefix, context) {
+  const { env } = d;
+  if (!env.ACS_CONNECTION_STRING || !env.MAIL_SENDER) return;
+  const send = (to, content, replyTo) => d.send({ senderAddress: env.MAIL_SENDER, recipients: { to: [{ address: to }] }, ...(replyTo ? { replyTo } : {}), content }, env)
+    .catch((e) => context?.warn?.('ticket email failed', e.message));
+  const chapter = env.TICKETS_NOTIFY || env.CONTACT_INBOX;
+  await send(order.buyer.email, confirmationEmail(order, catalog, prefix, env.PUBLIC_ORIGIN), chapter ? [{ address: chapter }] : undefined);
+  if (chapter) await send(chapter, chapterNotice(order, prefix), [{ address: order.buyer.email, displayName: order.buyer.name }]);
+}
+
+// GET /api/tickets/order?id=...  The thank-you page. The order id is the secret.
+export function orderStatusHandler(o = {}) {
+  const d = deps(o);
+  return async (req) => {
+    const id = new URL(req.url).searchParams.get('id') || '';
+    if (!/^[A-Za-z0-9_-]{16}$/.test(id) || !d.env.TICKETS_STORAGE_CONNECTION && !o.store) return reply(404, { error: 'Order not found.' });
+    const order = await value(d.store).getOrder(id);
+    if (!order) return reply(404, { error: 'Order not found.' });
+    const prefix = ticketPrefix(value(d.catalog).date);
+    return reply(200, {
+      id: order.id, status: order.status, name: order.buyer.name,
+      lines: order.lines.map(({ name, qty, totalCents }) => ({ name, qty, totalCents })),
+      totalCents: order.totalCents, seats: order.seats,
+      tickets: ticketsFor(order, prefix).map(({ number, guest, table }) => ({ number, guest, table }))
+    });
+  };
+}
+
+// Board access: the GitHub token Decap keeps after /admin sign-in, checked for
+// write access to the website repo. Results are cached for 10 minutes.
+const adminCache = new Map();
+export async function isAdmin(req, env, request = fetch, now = Date.now()) {
+  const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
+  if (!token || token.length > 500) return false;
+  const key = createHash('sha256').update(token).digest('hex');
+  const hit = adminCache.get(key);
+  if (hit && hit.expires > now) return hit.ok;
+  const repo = env.TICKETS_ADMIN_REPO || 'mkrouse/walleyes-for-tomorrow';
+  let ok = false;
+  try {
+    const res = await request(`https://api.github.com/repos/${repo}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'wft-tickets' },
+      signal: AbortSignal.timeout(8000)
+    });
+    ok = res.ok && (await res.json()).permissions?.push === true;
+  } catch { ok = false; }
+  adminCache.set(key, { ok, expires: now + 10 * 60000 });
+  return ok;
+}
+
+// GET /api/tickets/roster  (board only)  JSON, or ?format=csv
+export function rosterHandler(o = {}) {
+  const d = deps(o);
+  return async (req) => {
+    if (!d.env.TICKETS_STORAGE_CONNECTION && !o.store) return reply(503, { error: 'Ticket storage is not set up yet.' });
+    if (!await isAdmin(req, d.env, d.request, d.now())) return reply(401, { error: 'Sign in at /admin with a board GitHub account first.' });
+    const catalog = value(d.catalog);
+    const store = value(d.store);
+    const prefix = ticketPrefix(catalog.date);
+    const [orders, { doc }] = await Promise.all([store.listOrders(), store.getInventory()]);
+    if (new URL(req.url).searchParams.get('format') === 'csv') {
+      return {
+        status: 200,
+        body: rosterCsv(orders, prefix),
+        headers: { ...headers, 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="banquet-roster-${new Date(d.now()).toISOString().slice(0, 10)}.csv"` }
+      };
+    }
+    const shown = orders.filter((x) => x.status !== 'cancelled' && x.status !== 'expired').sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return reply(200, {
+      summary: summary(orders, doc, catalog.capacity, d.now()),
+      orders: shown.map((x) => ({ ...x, tickets: ticketsFor(x, prefix) }))
+    });
+  };
+}
+
+// POST /api/tickets/manual (board only): record a cash, in-person Square or complimentary order.
+// It counts against the seat cap and gets ticket numbers right away.
+export function manualOrderHandler(o = {}) {
+  const d = deps(o);
+  return async (req, context) => {
+    const { env } = d;
+    if (!env.TICKETS_STORAGE_CONNECTION && !o.store) return reply(503, { error: 'Ticket storage is not set up yet.' });
+    if (!sameOrigin(req.headers.get('origin'), env.PUBLIC_ORIGIN)) return reply(403, { error: 'Request not allowed.' });
+    if (!await isAdmin(req, env, d.request, d.now())) return reply(401, { error: 'Sign in at /admin with a board GitHub account first.' });
+    const catalog = value(d.catalog);
+    const now = d.now();
+    let body, order;
+    try {
+      body = await readJson(req);
+      const source = ['cash', 'comp', 'square-in-person'].includes(body.source) ? body.source : null;
+      if (!source) throw new Error('Choose how it was paid.');
+      const b = body.buyer ?? {};
+      const buyer = {
+        name: line(b.name, 'Name', 100, true),
+        company: line(b.company, 'Company', 120),
+        email: b.email ? emailAddress(b.email) : '',
+        phone: line(b.phone, 'Phone', 40),
+        address: line(b.address, 'Address', 200)
+      };
+      const priced = priceOrder(catalog, body.items, new Date(0)); // board can record past-deadline add-ons
+      if (source === 'comp') priced.lines.forEach((l) => { l.totalCents = 0; });
+      order = {
+        id: newOrderId(), status: 'pending', source, createdAt: new Date(now).toISOString(),
+        buyer, guests: parseGuests(paragraph(body.guests, 'Guest names', 3000)), notes: paragraph(body.notes, 'Notes', 1000),
+        lines: priced.lines, seats: priced.seats, totalCents: source === 'comp' ? 0 : priced.totalCents
+      };
+    } catch (error) {
+      return reply(400, { error: error instanceof SyntaxError ? 'Send the order form.' : error.message });
+    }
+    const store = value(d.store);
+    try {
+      await holdSeats(store, { orderId: order.id, seats: order.seats, capacity: catalog.capacity, now });
+      await store.putOrder(order);
+      const { order: paid } = await confirmPaid(store, order.id, { capacity: catalog.capacity, now });
+      return reply(200, { order: { ...paid, tickets: ticketsFor(paid, ticketPrefix(catalog.date)) } });
+    } catch (error) {
+      if (error instanceof SoldOut) return reply(409, { error: error.message });
+      context?.error?.('manual order failed', error.message);
+      return reply(500, { error: 'Could not save the order. Please try again.' });
+    }
+  };
+}

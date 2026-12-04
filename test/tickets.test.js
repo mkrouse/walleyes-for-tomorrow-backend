@@ -1,0 +1,189 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { buildCatalog, priceOrder, salesOpen } from '../src/tickets/catalog.js';
+import { memoryStore } from '../src/tickets/store.js';
+import { holdSeats, confirmPaid, markRefunded, ticketsFor, rosterCsv, SoldOut, ticketPrefix } from '../src/tickets/orders.js';
+import { validSignature } from '../src/tickets/square.js';
+import { availabilityHandler, checkoutHandler, webhookHandler, orderStatusHandler, rosterHandler, manualOrderHandler } from '../src/tickets/handlers.js';
+
+const banquet = {
+  title: '2027 Annual Fundraising Banquet', date: '2027-03-04', venue: 'The Swan Club', ticketStatus: 'On sale',
+  seatCapacity: 350, orderDeadline: '2027-02-19',
+  packages: [
+    { id: 'gold', name: 'Gold Sponsor', price: 2000, seats: 8 },
+    { id: 'bronze', name: 'Bronze Sponsor', price: 500, seats: 2 },
+    { id: 'individual', name: 'Individual Banquet Ticket', price: 75, seats: 1 },
+    { id: 'gun-board', name: 'Gun Board Pre-Purchase Package', price: 100, seats: 0, availableUntil: '2027-02-19' }
+  ]
+};
+const catalog = buildCatalog(banquet);
+const NOW = Date.parse('2027-01-10T18:00:00Z');
+const env = {
+  PUBLIC_ORIGIN: 'https://chapter.example', TICKETS_STORAGE_CONNECTION: 'x', SQUARE_ACCESS_TOKEN: 't', SQUARE_LOCATION_ID: 'L1',
+  TURNSTILE_SECRET_KEY: 's', SQUARE_WEBHOOK_SIGNATURE_KEY: 'whkey', ACS_CONNECTION_STRING: 'a', MAIL_SENDER: 'no@x.example', CONTACT_INBOX: 'board@chapter.example'
+};
+const turnstileOk = async (url) => {
+  if (String(url).includes('turnstile')) return { json: async () => ({ success: true, action: 'tickets', hostname: 'chapter.example' }) };
+  if (String(url).includes('api.github.com')) return { ok: true, json: async () => ({ permissions: { push: true } }) };
+  throw new Error('unexpected fetch ' + url);
+};
+function fakeSquare() {
+  const links = [], deleted = [], orders = new Map();
+  return {
+    links, deleted, orders,
+    async createPaymentLink(order) { const id = `link${links.length}`; links.push({ id, order }); orders.set(`sq-${order.id}`, { reference_id: order.id }); return { id, url: `https://square.link/u/${id}`, squareOrderId: `sq-${order.id}` }; },
+    async deletePaymentLink(id) { deleted.push(id); },
+    async getOrder(id) { return orders.get(id); },
+    async getPayment(id) { return { order_id: id.replace('pay-', ''), refunded_money: { amount: 50000 } }; }
+  };
+}
+const checkoutReq = (body, origin = env.PUBLIC_ORIGIN) => new Request('https://chapter.example/api/tickets/checkout', {
+  method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify(body)
+});
+const buyer = { name: 'Pat Angler', email: 'pat@example.org', phone: '920-555-0100', company: 'Pat Bait Co' };
+
+test('prices come from the catalog and seats add up', () => {
+  const p = priceOrder(catalog, { gold: 1, individual: 2, 'gun-board': 3 }, new Date(NOW));
+  assert.equal(p.seats, 10);
+  assert.equal(p.totalCents, 200000 + 15000 + 30000);
+  assert.throws(() => priceOrder(catalog, {}), /at least one/);
+  assert.throws(() => priceOrder(catalog, { nope: 1 }), /no longer offered/);
+  assert.throws(() => priceOrder(catalog, { individual: 1.5 }), /between/);
+});
+
+test('sales close after the order deadline (end of day in Green Bay)', () => {
+  assert.equal(salesOpen(catalog, new Date('2027-02-20T05:59:00Z')), true); // 11:59 PM Feb 19 CST
+  assert.equal(salesOpen(catalog, new Date('2027-02-20T06:01:00Z')), false);
+  assert.equal(salesOpen(buildCatalog({ ...banquet, ticketStatus: 'Coming soon' }), new Date(NOW)), false);
+  assert.throws(() => priceOrder(catalog, { 'gun-board': 1 }, new Date('2027-02-21T00:00:00Z')), /no longer available/);
+});
+
+test('never sells more than the seat cap, even with simultaneous orders', async () => {
+  const store = memoryStore();
+  const results = await Promise.allSettled(Array.from({ length: 60 }, (_, i) => holdSeats(store, { orderId: `o${i}`, seats: 8, capacity: 350, now: NOW })));
+  const held = results.filter((r) => r.status === 'fulfilled').length;
+  assert.equal(held, 43); // 43 x 8 = 344; a 44th table would need 352
+  assert.ok(results.filter((r) => r.status === 'rejected').every((r) => r.reason instanceof SoldOut || /Too many/.test(r.reason.message)));
+  await assert.rejects(holdSeats(store, { orderId: 'big', seats: 8, capacity: 350, now: NOW }), /Only 6 seats/);
+  await holdSeats(store, { orderId: 'last', seats: 6, capacity: 350, now: NOW });
+  await assert.rejects(holdSeats(store, { orderId: 'one', seats: 1, capacity: 350, now: NOW }), /sold out/);
+});
+
+test('expired holds give their seats back', async () => {
+  const store = memoryStore();
+  await holdSeats(store, { orderId: 'a', seats: 350, capacity: 350, now: NOW, linkId: 'L-a' });
+  const { expired } = await holdSeats(store, { orderId: 'b', seats: 2, capacity: 350, now: NOW + 46 * 60000 });
+  assert.deepEqual(Object.keys(expired), ['a']);
+});
+
+test('payment assigns one ticket number per seat, once', async () => {
+  const store = memoryStore();
+  const order = { id: 'ord1', status: 'pending', buyer, guests: ['Pat Angler', 'Sam Angler'], lines: priceOrder(catalog, { bronze: 1, individual: 1, 'gun-board': 2 }, new Date(NOW)).lines, seats: 3, totalCents: 77500 };
+  await store.putOrder(order);
+  await holdSeats(store, { orderId: 'ord1', seats: 3, capacity: 350, now: NOW });
+  const first = await confirmPaid(store, 'ord1', { capacity: 350, now: NOW });
+  const again = await confirmPaid(store, 'ord1', { capacity: 350, now: NOW });
+  assert.equal(first.newlyPaid, true);
+  assert.equal(again.newlyPaid, false);
+  assert.equal(store.inventory.seatsSold, 3);
+  assert.equal(store.inventory.nextTicket, 4);
+  const tickets = ticketsFor(first.order, ticketPrefix('2027-03-04'));
+  assert.deepEqual(tickets.map((t) => [t.number, t.guest]), [['WFT27-001', 'Pat Angler'], ['WFT27-002', 'Sam Angler'], ['WFT27-003', 'Guest of Pat Bait Co']]);
+  const csv = rosterCsv([first.order], 'WFT27');
+  assert.match(csv, /WFT27-003,Guest of Pat Bait Co,Individual Banquet Ticket/);
+  assert.match(csv, /,,Gun Board Pre-Purchase Package x2,/);
+});
+
+test('a full refund frees seats but never reuses numbers', async () => {
+  const store = memoryStore();
+  await store.putOrder({ id: 'r1', status: 'pending', buyer, lines: priceOrder(catalog, { gold: 1 }).lines, seats: 8, totalCents: 200000 });
+  await confirmPaid(store, 'r1', { capacity: 350 });
+  await markRefunded(store, 'r1', { refundedCents: 100000 });
+  assert.equal(store.inventory.seatsSold, 8);
+  await markRefunded(store, 'r1', { refundedCents: 200000 });
+  assert.equal(store.inventory.seatsSold, 0);
+  assert.equal(store.inventory.nextTicket, 9);
+});
+
+test('CSV cells cannot start a spreadsheet formula', () => {
+  const o = { id: 'x', status: 'paid', source: 'online', firstTicket: 1, paidAt: 'now', buyer: { ...buyer, name: '=HYPERLINK("x")' }, lines: [{ name: 'Individual', qty: 1, seats: 1, totalCents: 7500 }], totalCents: 7500 };
+  assert.match(rosterCsv([o], 'WFT27'), /"'=HYPERLINK\(""x""\)"/);
+});
+
+test('webhook signatures are checked against the exact URL', () => {
+  const body = '{"a":1}', url = 'https://chapter.example/api/square-webhook';
+  const sig = createHmac('sha256', 'k').update(url + body).digest('base64');
+  assert.equal(validSignature(body, sig, { key: 'k', url }), true);
+  assert.equal(validSignature(body, sig, { key: 'k', url: url + '/' }), false);
+  assert.equal(validSignature(body + ' ', sig, { key: 'k', url }), false);
+});
+
+test('checkout -> Square -> webhook -> numbered tickets and emails', async () => {
+  const store = memoryStore(), square = fakeSquare(), sent = [];
+  const opts = { env, catalog, store, square, request: turnstileOk, send: async (m) => sent.push(m), now: () => NOW };
+
+  const avail = await availabilityHandler(opts)(new Request('https://chapter.example/api/tickets/availability'));
+  assert.equal(avail.jsonBody.open, true);
+  assert.equal(avail.jsonBody.seatsLeft, 350);
+
+  const res = await checkoutHandler(opts)(checkoutReq({ items: { gold: 1, 'gun-board': 2 }, buyer, guests: 'A\nB\nC', token: 'tok' }));
+  assert.equal(res.status, 200, JSON.stringify(res.jsonBody));
+  assert.match(res.jsonBody.url, /^https:\/\/square\.link/);
+  assert.equal(square.links[0].order.totalCents, 220000);
+  assert.equal((await availabilityHandler(opts)(new Request('https://x/'))).jsonBody.seatsLeft, 342);
+
+  const orderId = res.jsonBody.order;
+  const event = JSON.stringify({ type: 'payment.updated', data: { object: { payment: { id: 'p1', status: 'COMPLETED', order_id: `sq-${orderId}`, amount_money: { amount: 220000 } } } } });
+  const sign = (b) => createHmac('sha256', env.SQUARE_WEBHOOK_SIGNATURE_KEY).update('https://chapter.example/api/square-webhook' + b).digest('base64');
+  const hook = (b, sig = sign(b)) => webhookHandler(opts)(new Request('https://chapter.example/api/square-webhook', { method: 'POST', headers: { 'x-square-hmacsha256-signature': sig }, body: b }));
+
+  assert.equal((await hook(event, 'forged')).status, 401);
+  assert.equal((await hook(event)).status, 200);
+  assert.equal((await hook(event)).status, 200); // Square retries are harmless
+  assert.equal(sent.length, 2);
+  assert.match(sent[0].content.subject, /WFT27-001 to WFT27-008/);
+  assert.equal(sent[0].recipients.to[0].address, 'pat@example.org');
+  assert.equal(sent[1].recipients.to[0].address, 'board@chapter.example');
+
+  const status = await orderStatusHandler(opts)(new Request(`https://chapter.example/api/tickets/order?id=${orderId}`));
+  assert.equal(status.jsonBody.status, 'paid');
+  assert.equal(status.jsonBody.tickets.length, 8);
+  assert.equal(status.jsonBody.tickets[3].guest, 'Guest of Pat Bait Co');
+  assert.equal(status.jsonBody.email, undefined);
+
+  // A donation through the same Square account is ignored.
+  square.orders.set('donation', {});
+  const donation = JSON.stringify({ type: 'payment.updated', data: { object: { payment: { id: 'p2', status: 'COMPLETED', order_id: 'donation' } } } });
+  assert.equal((await hook(donation)).status, 200);
+
+  const roster = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster?format=csv', { headers: { Authorization: 'Bearer gh' } }));
+  assert.equal(roster.status, 200);
+  assert.equal(roster.body.trim().split('\r\n').length, 1 + 8 + 1);
+});
+
+test('checkout refuses other origins, bad input and sold-out orders', async () => {
+  const store = memoryStore();
+  const opts = { env, catalog: buildCatalog({ ...banquet, seatCapacity: 4 }), store, square: fakeSquare(), request: turnstileOk, now: () => NOW };
+  assert.equal((await checkoutHandler(opts)(checkoutReq({ items: { individual: 1 }, buyer }, 'https://evil.example'))).status, 403);
+  assert.equal((await checkoutHandler(opts)(checkoutReq({ items: { individual: 1 }, buyer: { ...buyer, phone: '' } }))).status, 400);
+  const full = await checkoutHandler(opts)(checkoutReq({ items: { gold: 1 }, buyer, token: 't' }));
+  assert.equal(full.status, 409);
+  assert.match(full.jsonBody.error, /Only 4 seats/);
+});
+
+test('roster and manual orders need board GitHub access', async () => {
+  const deny = async () => ({ ok: true, json: async () => ({ permissions: { push: false } }) });
+  const opts = { env, catalog, store: memoryStore(), request: deny, now: () => NOW };
+  const res = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { Authorization: 'Bearer nope' } }));
+  assert.equal(res.status, 401);
+
+  const store = memoryStore();
+  const ok = { env, catalog, store, request: turnstileOk, now: () => NOW };
+  const req = new Request('https://chapter.example/api/tickets/manual', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, Authorization: 'Bearer board' }, body: JSON.stringify({ source: 'comp', buyer: { name: 'Guest Speaker' }, items: { individual: 2 } }) });
+  const made = await manualOrderHandler(ok)(req);
+  assert.equal(made.status, 200, JSON.stringify(made.jsonBody));
+  assert.equal(made.jsonBody.order.totalCents, 0);
+  assert.equal(made.jsonBody.order.tickets.length, 2);
+  assert.equal(store.inventory.seatsSold, 2);
+});
