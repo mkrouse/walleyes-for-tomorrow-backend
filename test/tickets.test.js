@@ -187,3 +187,12 @@ test('roster and manual orders need board GitHub access', async () => {
   assert.equal(made.jsonBody.order.tickets.length, 2);
   assert.equal(store.inventory.seatsSold, 2);
 });
+
+test('sandbox mode takes test orders before the banquet is On sale', async () => {
+  const comingSoon = buildCatalog({ ...banquet, ticketStatus: 'Coming soon' });
+  const live = await availabilityHandler({ env, catalog: comingSoon, store: memoryStore(), now: () => NOW })(new Request('https://x/'));
+  assert.equal(live.jsonBody.open, false);
+  const test = await availabilityHandler({ env: { ...env, SQUARE_ENVIRONMENT: 'sandbox' }, catalog: comingSoon, store: memoryStore(), now: () => NOW })(new Request('https://x/'));
+  assert.equal(test.jsonBody.open, true);
+  assert.equal(test.jsonBody.sandbox, true);
+});

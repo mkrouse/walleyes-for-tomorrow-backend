@@ -19,12 +19,22 @@ export function ticketsConfigured(env) {
 }
 
 let defaultStore;
+const sandbox = (env) => env.SQUARE_ENVIRONMENT === 'sandbox';
+
+/**
+ * Orders are accepted while the banquet is On sale. In Square sandbox mode they are
+ * also accepted before that, so the board can test with Square's test cards while
+ * the public page still says "coming soon". No real money can move in sandbox.
+ */
+export function ordersOpen(catalog, env, now) {
+  return ticketsConfigured(env) && (salesOpen(catalog, now) || (sandbox(env) && salesOpen({ ...catalog, onSale: true }, now)));
+}
 function deps(overrides) {
   const env = overrides.env ?? process.env;
   return {
     env,
     catalog: overrides.catalog ?? (() => loadCatalog()),
-    store: overrides.store ?? (() => (defaultStore ??= tableStore(env.TICKETS_STORAGE_CONNECTION))),
+    store: overrides.store ?? (() => (defaultStore ??= tableStore(env.TICKETS_STORAGE_CONNECTION, sandbox(env) ? 'sandbox' : ''))),
     square: overrides.square ?? squareClient(env, overrides.request),
     send: overrides.send ?? sendWithAcs,
     request: overrides.request ?? fetch,
@@ -66,13 +76,14 @@ export function availabilityHandler(o = {}) {
   return async (_req, context) => {
     const catalog = value(d.catalog);
     const now = d.now();
-    const open = ticketsConfigured(d.env) && salesOpen(catalog, new Date(now));
+    const open = ordersOpen(catalog, d.env, new Date(now));
     let left = null;
     if (open) {
       try { left = seatsLeft((await value(d.store).getInventory()).doc, catalog.capacity, now); }
       catch (e) { context?.error?.('inventory read failed', e.message); return reply(503, { open: false, error: 'Ticket sales are briefly unavailable. Please try again shortly.' }); }
     }
     return reply(200, {
+      ...(sandbox(d.env) ? { sandbox: true } : {}),
       open: open && left > 0,
       soldOut: open && left === 0,
       capacity: catalog.capacity,
@@ -90,7 +101,7 @@ export function checkoutHandler(o = {}) {
     const { env } = d;
     const catalog = value(d.catalog);
     const now = d.now();
-    if (!ticketsConfigured(env) || !salesOpen(catalog, new Date(now))) return reply(503, { error: 'Online ticket sales are closed.' });
+    if (!ordersOpen(catalog, env, new Date(now))) return reply(503, { error: 'Online ticket sales are closed.' });
     if (!sameOrigin(req.headers.get('origin'), env.PUBLIC_ORIGIN)) return reply(403, { error: 'Request not allowed.' });
 
     let body, buyer, priced, guests, notes;

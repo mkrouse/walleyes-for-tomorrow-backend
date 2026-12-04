@@ -41,7 +41,7 @@ These are Static Web App application settings, all set by Terraform:
 | `TICKETS_STORAGE_CONNECTION` | Storage account for ticket orders |
 | `SQUARE_ACCESS_TOKEN`, `SQUARE_LOCATION_ID` | Square application credentials (creates checkout links, reads orders) |
 | `SQUARE_WEBHOOK_SIGNATURE_KEY` | From the Square webhook subscription |
-| `SQUARE_ENVIRONMENT` | `production` (default) or `sandbox` |
+| `SQUARE_ENVIRONMENT` | `production` (default) or `sandbox`. In sandbox, orders go to separate `sandbox*` tables and are accepted before the banquet is On sale, so the board can test with Square test cards. |
 | `TICKETS_NOTIFY` | Optional: who gets a copy of each order. Defaults to `CONTACT_INBOX`. |
 
 The form stays closed (HTTP 503, with a friendly message on the page) until all the form settings are present. Sign-in stays closed until the OAuth settings are present. Online ticket sales stay closed until the ticket and Square settings are present and the banquet is set to On sale. Never commit `local.settings.json` or real keys: **this repository is public.**

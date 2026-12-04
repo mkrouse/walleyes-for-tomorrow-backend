@@ -13,9 +13,11 @@ export class Conflict extends Error {}
 
 export const emptyInventory = () => ({ seatsSold: 0, nextTicket: 1, holds: {}, assigned: {} });
 
-export function tableStore(connectionString) {
-  const orders = TableClient.fromConnectionString(connectionString, 'ticketorders');
-  const inventory = TableClient.fromConnectionString(connectionString, 'ticketinventory');
+// Sandbox test orders go to their own tables (prefix "sandbox"), so going live
+// starts from an empty roster with no cleanup.
+export function tableStore(connectionString, prefix = '') {
+  const orders = TableClient.fromConnectionString(connectionString, `${prefix}ticketorders`);
+  const inventory = TableClient.fromConnectionString(connectionString, `${prefix}ticketinventory`);
   let ready;
   const ensure = () => (ready ??= Promise.all([orders.createTable(), inventory.createTable()]).catch((e) => { ready = undefined; throw e; }));
 
