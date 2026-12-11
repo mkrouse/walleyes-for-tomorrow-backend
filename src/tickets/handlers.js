@@ -202,7 +202,9 @@ async function notify(d, order, catalog, prefix, context) {
   const send = (to, content, replyTo) => d.send({ senderAddress: env.MAIL_SENDER, recipients: { to: [{ address: to }] }, ...(replyTo ? { replyTo } : {}), content }, env)
     .catch((e) => context?.warn?.('ticket email failed', e.message));
   const chapter = env.TICKETS_NOTIFY || env.CONTACT_INBOX;
-  await send(order.buyer.email, confirmationEmail(order, catalog, prefix, env.PUBLIC_ORIGIN), chapter ? [{ address: chapter }] : undefined);
+  // The sender is a no-reply address, so buyer replies go to the chapter's public inbox.
+  const replyTo = env.CONTACT_INBOX || chapter;
+  await send(order.buyer.email, confirmationEmail(order, catalog, prefix, env.PUBLIC_ORIGIN, replyTo), replyTo ? [{ address: replyTo }] : undefined);
   if (chapter) await send(chapter, chapterNotice(order, prefix), [{ address: order.buyer.email, displayName: order.buyer.name }]);
 }
 

@@ -34,7 +34,7 @@ These are Static Web App application settings, all set by Terraform:
 | Setting | Purpose |
 | --- | --- |
 | `PUBLIC_ORIGIN` | Exact site origin, e.g. `https://greenbaywalleyesfortomorrow.org` |
-| `CONTACT_INBOX` | Where form emails go |
+| `CONTACT_INBOX` | The chapter's public inbox (news@greenbaywalleyesfortomorrow.org). Form emails go here, and ticket confirmations use it as Reply-To because `MAIL_SENDER` is a no-reply address. |
 | `MAIL_SENDER`, `ACS_CONNECTION_STRING` | Azure Communication Services email |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | Spam protection |
 | `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` | GitHub OAuth app for Decap. Set its callback URL to `<PUBLIC_ORIGIN>/api/callback`. |
