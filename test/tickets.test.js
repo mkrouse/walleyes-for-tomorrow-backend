@@ -145,6 +145,8 @@ test('checkout -> Square -> webhook -> numbered tickets and emails', async () =>
   assert.match(sent[0].content.subject, /WFT27-001 to WFT27-008/);
   assert.equal(sent[0].recipients.to[0].address, 'pat@example.org');
   assert.equal(sent[1].recipients.to[0].address, 'board@chapter.example');
+  assert.deepEqual(sent[0].replyTo, [{ address: 'board@chapter.example' }]);
+  assert.match(sent[0].content.plainText, /reply to this email, or write to board@chapter\.example/);
 
   const status = await orderStatusHandler(opts)(new Request(`https://chapter.example/api/tickets/order?id=${orderId}`));
   assert.equal(status.jsonBody.status, 'paid');

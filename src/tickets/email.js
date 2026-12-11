@@ -2,7 +2,7 @@
 import { dollars } from './catalog.js';
 import { ticketsFor } from './orders.js';
 
-export function confirmationEmail(order, catalog, prefix, origin) {
+export function confirmationEmail(order, catalog, prefix, origin, replyTo = '') {
   const tickets = ticketsFor(order, prefix);
   const event = [catalog.title, catalog.date && new Date(`${catalog.date}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' }), catalog.venue, catalog.time].filter(Boolean);
   const lines = [
@@ -23,7 +23,7 @@ export function confirmationEmail(order, catalog, prefix, origin) {
     lines.push('', 'Give your name at the door on banquet night. Nothing needs to be printed.');
   }
   if (order.lines.some((l) => l.seats === 0)) lines.push('', 'Pre-purchased raffle packages are ready for pickup at the front door on banquet night.');
-  lines.push('', `Order ${order.id}. Your Square receipt was sent separately.`, `View your tickets: ${origin}/banquet/thanks/?order=${order.id}`, '', 'Walleyes For Tomorrow Bay of Green Bay Chapter');
+  lines.push('', `Order ${order.id}. Your Square receipt was sent separately.`, `View your tickets: ${origin}/banquet/thanks/?order=${order.id}`, '', replyTo ? `Questions? Just reply to this email, or write to ${replyTo}.` : `Questions? Contact the chapter at ${origin}/contact/.`, '', 'Walleyes For Tomorrow Bay of Green Bay Chapter');
   return { subject: `Your banquet tickets: ${tickets.length ? `${tickets[0].number}${tickets.length > 1 ? ` to ${tickets.at(-1).number}` : ''}` : `order ${order.id}`}`, plainText: lines.join('\n') };
 }
 
