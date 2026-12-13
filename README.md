@@ -13,7 +13,7 @@ Small Node 22 Azure Functions that run as the **managed API** of the chapter's A
 | `POST /api/square-webhook` | Square calls this when a payment completes or is refunded. Verifies Square's signature, marks the order paid, gives every seat a ticket number (WFT27-001...) and emails the buyer and the chapter. |
 | `GET /api/tickets/order?id=` | The thank-you page: order status and ticket numbers. The random order id is the only key. |
 | `GET /api/tickets/roster` | Board only: every order, or `?format=csv` for a one-row-per-seat roster. |
-| `POST /api/tickets/manual` | Board only: record a cash, in-person Square or complimentary order so it counts toward the seat cap. |
+| `POST /api/tickets/manual` | Board only: record a mailed check, cash, in-person Square or complimentary order so it counts toward the seat cap. With `sendEmail: true` the buyer gets a confirmation email. |
 
 ## Banquet tickets
 

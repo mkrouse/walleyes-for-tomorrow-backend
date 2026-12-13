@@ -166,13 +166,18 @@ const csvCell = (v) => {
   return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
 };
 
+/** How an order was paid, for the roster and the chapter's copy (adds the check number). */
+export function paidBy(order) {
+  return order.source === 'check' && order.checkNumber ? `check #${order.checkNumber}` : order.source;
+}
+
 /** One row per seat (paid and refunded orders), then one row per seatless add-on. */
 export function rosterCsv(orders, prefix) {
   const header = ['Ticket', 'Guest', 'Package', 'Table', 'Buyer', 'Company', 'Email', 'Phone', 'Address', 'Order', 'Paid by', 'Status', 'Order total', 'Paid at', 'Notes'];
   const rows = [header];
   const sorted = orders.filter((o) => ['paid', 'refunded'].includes(o.status)).sort((a, b) => (a.firstTicket || 1e9) - (b.firstTicket || 1e9) || a.paidAt.localeCompare(b.paidAt));
   for (const o of sorted) {
-    const base = [o.buyer.name, o.buyer.company, o.buyer.email, o.buyer.phone, o.buyer.address, o.id, o.source, o.status, dollars(o.totalCents), o.paidAt, o.notes];
+    const base = [o.buyer.name, o.buyer.company, o.buyer.email, o.buyer.phone, o.buyer.address, o.id, paidBy(o), o.status, dollars(o.totalCents), o.paidAt, o.notes];
     for (const t of ticketsFor(o, prefix)) rows.push([t.number, t.guest, t.package, t.table, ...base]);
     for (const l of o.lines.filter((l) => l.seats === 0)) rows.push(['', '', `${l.name} x${l.qty}`, '', ...base]);
   }
