@@ -11,6 +11,8 @@ import {
 } from './orders.js';
 import { confirmationEmail, chapterNotice } from './email.js';
 
+const MANUAL_SOURCES = ['check', 'cash', 'comp', 'square-in-person'];
+
 const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 const reply = (status, body) => ({ status, jsonBody: body, headers });
 
@@ -196,16 +198,18 @@ export function webhookHandler(o = {}) {
   };
 }
 
+// Emails the buyer and the chapter. Returns true when the buyer's email was handed to ACS.
 async function notify(d, order, catalog, prefix, context) {
   const { env } = d;
-  if (!env.ACS_CONNECTION_STRING || !env.MAIL_SENDER) return;
+  if (!env.ACS_CONNECTION_STRING || !env.MAIL_SENDER) return false;
   const send = (to, content, replyTo) => d.send({ senderAddress: env.MAIL_SENDER, recipients: { to: [{ address: to }] }, ...(replyTo ? { replyTo } : {}), content }, env)
-    .catch((e) => context?.warn?.('ticket email failed', e.message));
+    .then(() => true, (e) => { context?.warn?.('ticket email failed', e.message); return false; });
   const chapter = env.TICKETS_NOTIFY || env.CONTACT_INBOX;
   // The sender is a no-reply address, so buyer replies go to the chapter's public inbox.
   const replyTo = env.CONTACT_INBOX || chapter;
-  await send(order.buyer.email, confirmationEmail(order, catalog, prefix, env.PUBLIC_ORIGIN, replyTo), replyTo ? [{ address: replyTo }] : undefined);
-  if (chapter) await send(chapter, chapterNotice(order, prefix), [{ address: order.buyer.email, displayName: order.buyer.name }]);
+  const sent = order.buyer.email ? await send(order.buyer.email, confirmationEmail(order, catalog, prefix, env.PUBLIC_ORIGIN, replyTo), replyTo ? [{ address: replyTo }] : undefined) : false;
+  if (chapter) await send(chapter, chapterNotice(order, prefix), order.buyer.email ? [{ address: order.buyer.email, displayName: order.buyer.name }] : undefined);
+  return sent;
 }
 
 // GET /api/tickets/order?id=...  The thank-you page. The order id is the secret.
@@ -273,8 +277,9 @@ export function rosterHandler(o = {}) {
   };
 }
 
-// POST /api/tickets/manual (board only): record a cash, in-person Square or complimentary order.
-// It counts against the seat cap and gets ticket numbers right away.
+// POST /api/tickets/manual (board only): record a mailed check, cash, in-person Square or
+// complimentary order. It counts against the seat cap and gets ticket numbers right away.
+// With sendEmail: true the buyer gets the confirmation email and the chapter gets its copy.
 export function manualOrderHandler(o = {}) {
   const d = deps(o);
   return async (req, context) => {
@@ -284,10 +289,10 @@ export function manualOrderHandler(o = {}) {
     if (!await isAdmin(req, env, d.request, d.now())) return reply(401, { error: 'Sign in at /admin with a board GitHub account first.' });
     const catalog = value(d.catalog);
     const now = d.now();
-    let body, order;
+    let body, order, sendEmail;
     try {
       body = await readJson(req);
-      const source = ['cash', 'comp', 'square-in-person'].includes(body.source) ? body.source : null;
+      const source = MANUAL_SOURCES.includes(body.source) ? body.source : null;
       if (!source) throw new Error('Choose how it was paid.');
       const b = body.buyer ?? {};
       const buyer = {
@@ -297,12 +302,16 @@ export function manualOrderHandler(o = {}) {
         phone: line(b.phone, 'Phone', 40),
         address: line(b.address, 'Address', 200)
       };
+      sendEmail = body.sendEmail === true;
+      if (sendEmail && !buyer.email) throw new Error("Add the buyer's email to send a confirmation, or untick the email box.");
+      const checkNumber = source === 'check' ? line(body.checkNumber, 'Check number', 30) : '';
       const priced = priceOrder(catalog, body.items, new Date(0)); // board can record past-deadline add-ons
       if (source === 'comp') priced.lines.forEach((l) => { l.totalCents = 0; });
       order = {
         id: newOrderId(), status: 'pending', source, createdAt: new Date(now).toISOString(),
         buyer, guests: parseGuests(paragraph(body.guests, 'Guest names', 3000)), notes: paragraph(body.notes, 'Notes', 1000),
-        lines: priced.lines, seats: priced.seats, totalCents: source === 'comp' ? 0 : priced.totalCents
+        lines: priced.lines, seats: priced.seats, totalCents: source === 'comp' ? 0 : priced.totalCents,
+        ...(checkNumber ? { checkNumber } : {})
       };
     } catch (error) {
       return reply(400, { error: error instanceof SyntaxError ? 'Send the order form.' : error.message });
@@ -311,8 +320,9 @@ export function manualOrderHandler(o = {}) {
     try {
       await holdSeats(store, { orderId: order.id, seats: order.seats, capacity: catalog.capacity, now });
       await store.putOrder(order);
-      const { order: paid } = await confirmPaid(store, order.id, { capacity: catalog.capacity, now });
-      return reply(200, { order: { ...paid, tickets: ticketsFor(paid, ticketPrefix(catalog.date)) } });
+      const { order: paid, newlyPaid } = await confirmPaid(store, order.id, { capacity: catalog.capacity, now });
+      const emailed = sendEmail && newlyPaid ? await notify(d, paid, catalog, ticketPrefix(catalog.date), context) : false;
+      return reply(200, { emailed, order: { ...paid, tickets: ticketsFor(paid, ticketPrefix(catalog.date)) } });
     } catch (error) {
       if (error instanceof SoldOut) return reply(409, { error: error.message });
       context?.error?.('manual order failed', error.message);

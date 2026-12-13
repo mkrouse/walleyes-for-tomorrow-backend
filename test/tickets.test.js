@@ -190,6 +190,45 @@ test('roster and manual orders need board GitHub access', async () => {
   assert.equal(store.inventory.seatsSold, 2);
 });
 
+test('a mailed check is recorded as sold and the buyer gets a check confirmation', async () => {
+  const store = memoryStore();
+  const sent = [];
+  const ok = { env, catalog, store, request: turnstileOk, now: () => NOW, send: async (m) => { sent.push(m); } };
+  const post = (body) => manualOrderHandler(ok)(new Request('https://chapter.example/api/tickets/manual', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, Authorization: 'Bearer board' }, body: JSON.stringify(body)
+  }));
+
+  const noEmail = await post({ source: 'check', checkNumber: '1042', sendEmail: true, buyer: { name: 'Lee Reed' }, items: { individual: 2 } });
+  assert.equal(noEmail.status, 400);
+  assert.match(noEmail.jsonBody.error, /buyer's email/);
+  assert.equal(store.inventory.seatsSold, 0);
+
+  const made = await post({ source: 'check', checkNumber: '1042', sendEmail: true, buyer: { name: 'Lee Reed', email: 'lee@example.org', address: '1 Main St, De Pere, WI' }, items: { individual: 2 } });
+  assert.equal(made.status, 200, JSON.stringify(made.jsonBody));
+  assert.equal(made.jsonBody.emailed, true);
+  assert.equal(made.jsonBody.order.checkNumber, '1042');
+  assert.equal(made.jsonBody.order.totalCents, 15000);
+  assert.equal(made.jsonBody.order.tickets.length, 2);
+  assert.equal(store.inventory.seatsSold, 2);
+
+  assert.equal(sent.length, 2);
+  const toBuyer = sent[0];
+  assert.equal(toBuyer.recipients.to[0].address, 'lee@example.org');
+  assert.deepEqual(toBuyer.replyTo, [{ address: 'board@chapter.example' }]);
+  assert.match(toBuyer.content.plainText, /We received your check/);
+  assert.match(toBuyer.content.plainText, /Paid by check #1042: \$150/);
+  assert.match(toBuyer.content.plainText, /held at the front door under Lee Reed/);
+  assert.doesNotMatch(toBuyer.content.plainText, /Square/);
+  assert.match(sent[1].content.plainText, /Paid by: check #1042/);
+
+  const quiet = await post({ source: 'cash', buyer: { name: 'Walk Up' }, items: { individual: 1 } });
+  assert.equal(quiet.jsonBody.emailed, false);
+  assert.equal(sent.length, 2);
+
+  const csv = rosterCsv(await store.listOrders(), ticketPrefix(catalog.date));
+  assert.match(csv, /check #1042/);
+});
+
 test('sandbox mode takes test orders before the banquet is On sale', async () => {
   const comingSoon = buildCatalog({ ...banquet, ticketStatus: 'Coming soon' });
   const live = await availabilityHandler({ env, catalog: comingSoon, store: memoryStore(), now: () => NOW })(new Request('https://x/'));
