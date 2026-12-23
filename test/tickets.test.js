@@ -363,3 +363,51 @@ test('Gun Board packages allow up to 999 per order; every other package stays at
   assert.equal(board.jsonBody.order.seats, 0);
   assert.equal(board.jsonBody.order.totalCents, 150 * 10000);
 });
+
+test('ticket helpers on the banquet list get the ticket page without repo access', async () => {
+  const helperCatalog = buildCatalog({ ...banquet, ticketHelpers: ['@Board-Helper', ' second ', 'bad name!', ''] });
+  assert.deepEqual([...helperCatalog.helpers], ['board-helper', 'second']);
+  const calls = [];
+  // Helper tokens have no scopes: the private repo answers 404, /user gives the username.
+  const request = async (url, init) => {
+    const token = init.headers.Authorization;
+    calls.push(`${token} ${new URL(url).pathname}`);
+    if (url.endsWith('/user')) {
+      if (token === 'Bearer helper-token') return { ok: true, json: async () => ({ login: 'Board-Helper' }) };
+      if (token === 'Bearer stranger-token') return { ok: true, json: async () => ({ login: 'someone-else' }) };
+      return { ok: false, json: async () => ({}) };
+    }
+    if (token === 'Bearer editor-token') return { ok: true, json: async () => ({ permissions: { push: true } }) };
+    return { ok: false, json: async () => ({ message: 'Not Found' }) };
+  };
+  const store = memoryStore();
+  const opts = { env, catalog: helperCatalog, store, request, now: () => NOW, send: async () => {} };
+  const roster = (token) => rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { 'X-GitHub-Token': token } }));
+  const manual = (token) => manualOrderHandler(opts)(new Request('https://chapter.example/api/tickets/manual', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, 'X-GitHub-Token': token },
+    body: JSON.stringify({ source: 'cash', buyer: { name: 'Door Sale' }, items: { individual: 2 } })
+  }));
+
+  const helper = await roster('helper-token');
+  assert.equal(helper.status, 200);
+  assert.deepEqual(helper.jsonBody.access, { editor: false, login: 'Board-Helper' });
+  const saved = await manual('helper-token');
+  assert.equal(saved.status, 200, JSON.stringify(saved.jsonBody));
+  assert.equal(saved.jsonBody.order.seats, 2);
+
+  const editor = await roster('editor-token');
+  assert.equal(editor.status, 200);
+  assert.equal(editor.jsonBody.access.editor, true);
+
+  const stranger = await roster('stranger-token');
+  assert.equal(stranger.status, 403);
+  assert.match(stranger.jsonBody.error, /someone-else isn't on the ticket page list/);
+  assert.equal((await manual('stranger-token')).status, 403);
+  assert.equal((await store.listOrders()).length, 1);
+
+  // A helper taken off the list loses access on the next request, cache or not.
+  const removed = { ...opts, catalog: buildCatalog({ ...banquet, ticketHelpers: ['second'] }) };
+  const after = await rosterHandler(removed)(new Request('https://chapter.example/api/tickets/roster', { headers: { 'X-GitHub-Token': 'helper-token' } }));
+  assert.equal(after.status, 403);
+  assert.equal(calls.filter((c) => c.startsWith('Bearer helper-token')).length, 2); // repo + /user, cached after
+});

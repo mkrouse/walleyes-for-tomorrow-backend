@@ -6,6 +6,18 @@
 import { readFileSync } from 'node:fs';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+/** GitHub usernames: letters, digits and single hyphens, at most 39 characters. */
+const GITHUB_LOGIN = /^[a-z\d](?:[a-z\d]|-(?=[a-z\d])){0,38}$/i;
+
+/**
+ * Board members who may use the ticket page (roster, check-in, recording orders) without
+ * being able to edit the website. A list of GitHub usernames in the banquet entry's
+ * ticketHelpers field. Stored lowercase; bad entries are skipped.
+ */
+export function ticketHelpers(banquet) {
+  const list = Array.isArray(banquet?.ticketHelpers) ? banquet.ticketHelpers : [];
+  return new Set(list.map((x) => String(x ?? '').trim().replace(/^@/, '').toLowerCase()).filter((x) => GITHUB_LOGIN.test(x)));
+}
 
 export const MAX_SEATS_PER_ORDER = 40;
 /** Gun Board packages carry no seat, so online they must come with a banquet ticket. */
@@ -61,6 +73,7 @@ export function buildCatalog(banquet) {
     orderDeadline: DATE.test(banquet?.orderDeadline ?? '') ? banquet.orderDeadline : '',
     capacity: Number.isInteger(capacity) && capacity > 0 ? capacity : 0,
     feeCoveragePercent: Number.isFinite(fee) && fee > 0 && fee <= 10 ? fee : 0,
+    helpers: ticketHelpers(banquet),
     packages
   };
 }

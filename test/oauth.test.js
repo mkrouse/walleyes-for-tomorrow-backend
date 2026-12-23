@@ -20,6 +20,13 @@ test('auth redirects to GitHub with a signed state and fixed callback', async ()
   assert.equal(validState(location.searchParams.get('state'), env), true);
 });
 
+test('the ticket page asks GitHub for no scopes at all', async () => {
+  const res = await authHandler(env)(get('/api/auth?scope=tickets'));
+  const location = new URL(res.headers.Location);
+  assert.equal(location.searchParams.has('scope'), false);
+  assert.equal(validState(location.searchParams.get('state'), env), true);
+});
+
 test('auth ignores unexpected scopes', async () => {
   const res = await authHandler(env)(get('/api/auth?scope=admin:org'));
   assert.equal(new URL(res.headers.Location).searchParams.get('scope'), 'repo');
