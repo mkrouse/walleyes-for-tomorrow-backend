@@ -10,11 +10,14 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 export const MAX_SEATS_PER_ORDER = 40;
 /** Gun Board packages carry no seat, so online they must come with a banquet ticket. */
 export const GUN_BOARD_ID = 'gun-board';
-export const GUN_BOARD_NEEDS_SEAT = 'Gun Board packages require a banquet ticket in the same order. Already have a ticket and want more? Contact Tom Kraft.';
+export const GUN_BOARD_NEEDS_SEAT = 'Gun Board packages require a banquet ticket in the same order. Already have a ticket and want more? Contact Tom Kraft at krafty1714@gmail.com.';
 
 export const FEE_LINE_ID = 'fee-coverage';
 export const FEE_LINE_NAME = 'Card fee coverage (donation)';
 export const MAX_QTY_PER_PACKAGE = 20;
+/** Gun Board packages have no real cap; 999 only catches a typo. */
+export const MAX_GUN_BOARD_PER_ORDER = 999;
+export const maxQtyFor = (id) => (id === GUN_BOARD_ID ? MAX_GUN_BOARD_PER_ORDER : MAX_QTY_PER_PACKAGE);
 
 /** Today's date in Green Bay as YYYY-MM-DD. */
 export function chicagoDate(now = new Date()) {
@@ -89,7 +92,8 @@ export function priceOrder(catalog, items, now = new Date()) {
     if (!qty) continue;
     const pkg = catalog.packages.get(id);
     if (!pkg) throw new Error('One of the ticket options is no longer offered. Please reload the page.');
-    if (!Number.isInteger(qty) || qty < 0 || qty > MAX_QTY_PER_PACKAGE) throw new Error(`Choose between 0 and ${MAX_QTY_PER_PACKAGE} of ${pkg.name}.`);
+    const max = maxQtyFor(id);
+    if (!Number.isInteger(qty) || qty < 0 || qty > max) throw new Error(`Choose between 0 and ${max} of ${pkg.name}.`);
     if (!packageOpen(pkg, now)) throw new Error(`${pkg.name} is no longer available.`);
     lines.push({ id, name: pkg.name, qty, priceCents: pkg.priceCents, seats: pkg.seats * qty, totalCents: pkg.priceCents * qty });
   }
