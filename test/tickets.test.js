@@ -328,7 +328,7 @@ test('online Gun Board orders need a seat, but the board can still record Gun Bo
   const alone = await checkoutHandler(opts)(checkoutReq({ items: { 'gun-board': 2 }, buyer, token: 'tok' }));
   assert.equal(alone.status, 400);
   assert.match(alone.jsonBody.error, /require a banquet ticket in the same order/);
-  assert.match(alone.jsonBody.error, /Contact Tom Kraft/);
+  assert.match(alone.jsonBody.error, /Contact Tom Kraft at krafty1714@gmail\.com/);
   assert.equal((await store.listOrders()).length, 0);
 
   const withSeat = await checkoutHandler(opts)(checkoutReq({ items: { individual: 1, 'gun-board': 2 }, buyer, token: 'tok' }));
@@ -340,4 +340,26 @@ test('online Gun Board orders need a seat, but the board can still record Gun Bo
   }));
   assert.equal(board.status, 200, JSON.stringify(board.jsonBody));
   assert.equal(board.jsonBody.order.seats, 0);
+});
+
+test('Gun Board packages allow up to 999 per order; every other package stays at 20', async () => {
+  const opts = { env, catalog, store: memoryStore(), square: fakeSquare(), request: turnstileOk, now: () => NOW, send: async () => {} };
+  const many = await checkoutHandler(opts)(checkoutReq({ items: { individual: 1, 'gun-board': 25 }, buyer, token: 'tok' }));
+  assert.equal(many.status, 200, JSON.stringify(many.jsonBody));
+
+  const tooMany = await checkoutHandler(opts)(checkoutReq({ items: { individual: 21 }, buyer, token: 'tok' }));
+  assert.equal(tooMany.status, 400);
+  assert.match(tooMany.jsonBody.error, /between 0 and 20 of Individual Banquet Ticket/);
+
+  const typo = await checkoutHandler(opts)(checkoutReq({ items: { individual: 1, 'gun-board': 1000 }, buyer, token: 'tok' }));
+  assert.equal(typo.status, 400);
+  assert.match(typo.jsonBody.error, /between 0 and 999 of Gun Board/);
+
+  const board = await manualOrderHandler(opts)(new Request('https://chapter.example/api/tickets/manual', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, 'X-GitHub-Token': 'board' },
+    body: JSON.stringify({ source: 'check', checkNumber: '2001', buyer: { name: 'Raffle Fan' }, items: { 'gun-board': 150 } })
+  }));
+  assert.equal(board.status, 200, JSON.stringify(board.jsonBody));
+  assert.equal(board.jsonBody.order.seats, 0);
+  assert.equal(board.jsonBody.order.totalCents, 150 * 10000);
 });
