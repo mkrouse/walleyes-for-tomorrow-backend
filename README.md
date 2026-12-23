@@ -10,10 +10,10 @@ Small Node 22 Azure Functions that run as the **managed API** of the chapter's A
 | `GET /api/callback` | Finishes GitHub sign-in and hands the token to `/admin` with `postMessage`, restricted to `PUBLIC_ORIGIN`. |
 | `GET /api/tickets/availability` | Whether online banquet sales are open, and how many seats are left. |
 | `POST /api/tickets/checkout` | Order page: checks Turnstile, holds the seats for 45 minutes, saves the order and returns a Square checkout link. |
-| `POST /api/square-webhook` | Square calls this when a payment completes or is refunded. Verifies Square's signature, marks the order paid, gives every seat a ticket number (WFT27-001...) and emails the buyer and the chapter. |
+| `POST /api/square-webhook` | Square calls this when a payment completes or is refunded. Verifies Square's signature, marks the order paid, gives every seat a ticket number (WFT27-001...) and emails the buyer (blind copy to `CONTACT_INBOX`) and the chapter. |
 | `GET /api/tickets/order?id=` | The thank-you page: order status and ticket numbers. The random order id is the only key. |
 | `GET /api/tickets/roster` | Board only: every order, or `?format=csv` for a one-row-per-seat roster. |
-| `POST /api/tickets/manual` | Board only: record a mailed check, cash, in-person Square or complimentary order so it counts toward the seat cap. With `sendEmail: true` the buyer gets a confirmation email. |
+| `POST /api/tickets/manual` | Board only: record a mailed check, cash, in-person Square or complimentary order so it counts toward the seat cap. The chapter inbox always gets the order notice. With `sendEmail: true` the buyer also gets a confirmation email, with a blind copy to the chapter inbox. |
 
 ## Banquet tickets
 
@@ -42,7 +42,7 @@ These are Static Web App application settings, all set by Terraform:
 | `SQUARE_ACCESS_TOKEN`, `SQUARE_LOCATION_ID` | Square application credentials (creates checkout links, reads orders) |
 | `SQUARE_WEBHOOK_SIGNATURE_KEY` | From the Square webhook subscription |
 | `SQUARE_ENVIRONMENT` | `production` (default) or `sandbox`. In sandbox, orders go to separate `sandbox*` tables and are accepted before the banquet is On sale, so the board can test with Square test cards. |
-| `TICKETS_NOTIFY` | Optional: who gets a copy of each order. Defaults to `CONTACT_INBOX`. |
+| `TICKETS_NOTIFY` | Optional: one more address for the order notice. `CONTACT_INBOX` always gets it, plus a blind copy of every buyer confirmation. |
 
 The form stays closed (HTTP 503, with a friendly message on the page) until all the form settings are present. Sign-in stays closed until the OAuth settings are present. Online ticket sales stay closed until the ticket and Square settings are present and the banquet is set to On sale. Never commit `local.settings.json` or real keys: **this repository is public.**
 

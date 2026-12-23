@@ -199,16 +199,36 @@ export function webhookHandler(o = {}) {
 }
 
 // Emails the buyer and the chapter. Returns true when the buyer's email was handed to ACS.
-async function notify(d, order, catalog, prefix, context) {
+// The chapter inbox (CONTACT_INBOX) gets a blind copy of every buyer confirmation and the
+// order notice for every order, so news@ holds a full record. TICKETS_NOTIFY, if set, also
+// gets the order notice. Pass { buyer: false } to skip the buyer's email (board orders
+// recorded without a confirmation still send the chapter notice).
+async function notify(d, order, catalog, prefix, context, { buyer = true } = {}) {
   const { env } = d;
   if (!env.ACS_CONNECTION_STRING || !env.MAIL_SENDER) return false;
-  const send = (to, content, replyTo) => d.send({ senderAddress: env.MAIL_SENDER, recipients: { to: [{ address: to }] }, ...(replyTo ? { replyTo } : {}), content }, env)
+  const send = (message) => d.send({ senderAddress: env.MAIL_SENDER, ...message }, env)
     .then(() => true, (e) => { context?.warn?.('ticket email failed', e.message); return false; });
-  const chapter = env.TICKETS_NOTIFY || env.CONTACT_INBOX;
+  const inbox = env.CONTACT_INBOX || '';
+  const same = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  const chapter = [inbox, env.TICKETS_NOTIFY || ''].filter((a, i, all) => a && all.findIndex((b) => b && same(a, b)) === i);
   // The sender is a no-reply address, so buyer replies go to the chapter's public inbox.
-  const replyTo = env.CONTACT_INBOX || chapter;
-  const sent = order.buyer.email ? await send(order.buyer.email, confirmationEmail(order, catalog, prefix, env.PUBLIC_ORIGIN, replyTo), replyTo ? [{ address: replyTo }] : undefined) : false;
-  if (chapter) await send(chapter, chapterNotice(order, prefix), order.buyer.email ? [{ address: order.buyer.email, displayName: order.buyer.name }] : undefined);
+  const replyTo = inbox || chapter[0] || '';
+  let sent = false;
+  if (buyer && order.buyer.email) {
+    const copy = inbox && !same(inbox, order.buyer.email) ? { bcc: [{ address: inbox }] } : {};
+    sent = await send({
+      recipients: { to: [{ address: order.buyer.email }], ...copy },
+      ...(replyTo ? { replyTo: [{ address: replyTo }] } : {}),
+      content: confirmationEmail(order, catalog, prefix, env.PUBLIC_ORIGIN, replyTo)
+    });
+  }
+  if (chapter.length) {
+    await send({
+      recipients: { to: chapter.map((address) => ({ address })) },
+      ...(order.buyer.email ? { replyTo: [{ address: order.buyer.email, displayName: order.buyer.name }] } : {}),
+      content: chapterNotice(order, prefix)
+    });
+  }
   return sent;
 }
 
@@ -279,7 +299,8 @@ export function rosterHandler(o = {}) {
 
 // POST /api/tickets/manual (board only): record a mailed check, cash, in-person Square or
 // complimentary order. It counts against the seat cap and gets ticket numbers right away.
-// With sendEmail: true the buyer gets the confirmation email and the chapter gets its copy.
+// The chapter inbox always gets the order notice. With sendEmail: true the buyer also gets
+// the confirmation email, with a blind copy to the chapter inbox.
 export function manualOrderHandler(o = {}) {
   const d = deps(o);
   return async (req, context) => {
@@ -321,7 +342,7 @@ export function manualOrderHandler(o = {}) {
       await holdSeats(store, { orderId: order.id, seats: order.seats, capacity: catalog.capacity, now });
       await store.putOrder(order);
       const { order: paid, newlyPaid } = await confirmPaid(store, order.id, { capacity: catalog.capacity, now });
-      const emailed = sendEmail && newlyPaid ? await notify(d, paid, catalog, ticketPrefix(catalog.date), context) : false;
+      const emailed = newlyPaid ? await notify(d, paid, catalog, ticketPrefix(catalog.date), context, { buyer: sendEmail }) : false;
       return reply(200, { emailed, order: { ...paid, tickets: ticketsFor(paid, ticketPrefix(catalog.date)) } });
     } catch (error) {
       if (error instanceof SoldOut) return reply(409, { error: error.message });
