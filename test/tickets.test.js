@@ -147,6 +147,8 @@ test('checkout -> Square -> webhook -> numbered tickets and emails', async () =>
   assert.equal(sent[1].recipients.to[0].address, 'board@chapter.example');
   assert.deepEqual(sent[0].replyTo, [{ address: 'board@chapter.example' }]);
   assert.match(sent[0].content.plainText, /reply to this email, or write to board@chapter\.example/);
+  assert.deepEqual(sent[0].recipients.bcc, [{ address: 'board@chapter.example' }]); // news@ keeps a copy
+  assert.deepEqual(sent[1].recipients.to, [{ address: 'board@chapter.example' }]);
 
   const status = await orderStatusHandler(opts)(new Request(`https://chapter.example/api/tickets/order?id=${orderId}`));
   assert.equal(status.jsonBody.status, 'paid');
@@ -181,7 +183,7 @@ test('roster and manual orders need board GitHub access', async () => {
   assert.equal(res.status, 401);
 
   const store = memoryStore();
-  const ok = { env, catalog, store, request: turnstileOk, now: () => NOW };
+  const ok = { env, catalog, store, request: turnstileOk, now: () => NOW, send: async () => {} };
   const req = new Request('https://chapter.example/api/tickets/manual', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, Authorization: 'Bearer board' }, body: JSON.stringify({ source: 'comp', buyer: { name: 'Guest Speaker' }, items: { individual: 2 } }) });
   const made = await manualOrderHandler(ok)(req);
   assert.equal(made.status, 200, JSON.stringify(made.jsonBody));
@@ -215,6 +217,7 @@ test('a mailed check is recorded as sold and the buyer gets a check confirmation
   const toBuyer = sent[0];
   assert.equal(toBuyer.recipients.to[0].address, 'lee@example.org');
   assert.deepEqual(toBuyer.replyTo, [{ address: 'board@chapter.example' }]);
+  assert.deepEqual(toBuyer.recipients.bcc, [{ address: 'board@chapter.example' }]);
   assert.match(toBuyer.content.plainText, /We received your check/);
   assert.match(toBuyer.content.plainText, /Paid by check #1042: \$150/);
   assert.match(toBuyer.content.plainText, /held at the front door under Lee Reed/);
@@ -223,7 +226,10 @@ test('a mailed check is recorded as sold and the buyer gets a check confirmation
 
   const quiet = await post({ source: 'cash', buyer: { name: 'Walk Up' }, items: { individual: 1 } });
   assert.equal(quiet.jsonBody.emailed, false);
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, 3); // no buyer email, but the chapter inbox still gets the notice
+  assert.deepEqual(sent[2].recipients.to, [{ address: 'board@chapter.example' }]);
+  assert.match(sent[2].content.plainText, /Paid by: cash/);
+  assert.equal(sent[2].replyTo, undefined);
 
   const csv = rosterCsv(await store.listOrders(), ticketPrefix(catalog.date));
   assert.match(csv, /check #1042/);
@@ -236,4 +242,19 @@ test('sandbox mode takes test orders before the banquet is On sale', async () =>
   const test = await availabilityHandler({ env: { ...env, SQUARE_ENVIRONMENT: 'sandbox' }, catalog: comingSoon, store: memoryStore(), now: () => NOW })(new Request('https://x/'));
   assert.equal(test.jsonBody.open, true);
   assert.equal(test.jsonBody.sandbox, true);
+});
+
+test('TICKETS_NOTIFY adds a recipient to the chapter notice without dropping the chapter inbox', async () => {
+  const store = memoryStore();
+  const sent = [];
+  const notifyEnv = { ...env, TICKETS_NOTIFY: 'Treasurer@Chapter.example' };
+  const ok = { env: notifyEnv, catalog, store, request: turnstileOk, now: () => NOW, send: async (m) => { sent.push(m); } };
+  const res = await manualOrderHandler(ok)(new Request('https://chapter.example/api/tickets/manual', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, Authorization: 'Bearer board' },
+    body: JSON.stringify({ source: 'comp', sendEmail: true, buyer: { name: 'Guest', email: 'guest@example.org' }, items: { individual: 1 } })
+  }));
+  assert.equal(res.status, 200, JSON.stringify(res.jsonBody));
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[0].recipients.bcc, [{ address: 'board@chapter.example' }]);
+  assert.deepEqual(sent[1].recipients.to, [{ address: 'board@chapter.example' }, { address: 'Treasurer@Chapter.example' }]);
 });
