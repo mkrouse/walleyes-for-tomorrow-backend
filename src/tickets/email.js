@@ -1,5 +1,5 @@
 // Confirmation email to the buyer and a copy to the chapter.
-import { dollars } from './catalog.js';
+import { dollars, FEE_LINE_ID } from './catalog.js';
 import { ticketsFor, paidBy } from './orders.js';
 
 // How the order was paid, in the buyer's words. Online orders paid through Square's checkout.
@@ -38,7 +38,8 @@ export function confirmationEmail(order, catalog, prefix, origin, replyTo = '') 
       ? `Your tickets will be held at the front door under ${order.buyer.company || order.buyer.name}. Just give your name when you arrive. Nothing needs to be printed.`
       : 'Give your name at the door on banquet night. Nothing needs to be printed.');
   }
-  if (order.lines.some((l) => l.seats === 0)) lines.push('', 'Pre-purchased raffle packages are ready for pickup at the front door on banquet night.');
+  if (order.lines.some((l) => l.seats === 0 && l.id !== FEE_LINE_ID)) lines.push('', 'Pre-purchased raffle packages are ready for pickup at the front door on banquet night.');
+  if (order.lines.some((l) => l.id === FEE_LINE_ID)) lines.push('', 'Thank you for covering the card processing fees. That part of your payment is a donation to the chapter.');
   lines.push('', `Order ${order.id}.${pay.receipt}`, `View your tickets: ${origin}/banquet/thanks/?order=${order.id}`, '', replyTo ? `Questions? Just reply to this email, or write to ${replyTo}.` : `Questions? Contact the chapter at ${origin}/contact/.`, '', 'Walleyes For Tomorrow Bay of Green Bay Chapter');
   return { subject: `Your banquet tickets: ${tickets.length ? `${tickets[0].number}${tickets.length > 1 ? ` to ${tickets.at(-1).number}` : ''}` : `order ${order.id}`}`, plainText: lines.join('\n') };
 }

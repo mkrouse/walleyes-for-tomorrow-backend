@@ -3,7 +3,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { Conflict } from './store.js';
-import { dollars } from './catalog.js';
+import { dollars, FEE_LINE_ID } from './catalog.js';
 
 export const HOLD_MINUTES = 45;
 const RETRIES = 25;
@@ -187,7 +187,11 @@ export function rosterCsv(orders, prefix) {
 export function summary(orders, inventoryDoc, capacity, now = Date.now()) {
   const paid = orders.filter((o) => o.status === 'paid');
   const byPackage = {};
-  for (const o of paid) for (const l of o.lines) byPackage[l.name] = (byPackage[l.name] ?? 0) + l.qty;
+  let feeCoverageCents = 0;
+  for (const o of paid) for (const l of o.lines) {
+    if (l.id === FEE_LINE_ID) { feeCoverageCents += l.totalCents; continue; }
+    byPackage[l.name] = (byPackage[l.name] ?? 0) + l.qty;
+  }
   return {
     capacity,
     seatsSold: inventoryDoc.seatsSold,
@@ -195,6 +199,8 @@ export function summary(orders, inventoryDoc, capacity, now = Date.now()) {
     seatsLeft: seatsLeft(inventoryDoc, capacity, now),
     orders: paid.length,
     revenueCents: paid.reduce((n, o) => n + o.totalCents, 0),
+    // Part of revenueCents: optional card fee coverage donations.
+    feeCoverageCents,
     byPackage
   };
 }

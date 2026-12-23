@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { line, paragraph, emailAddress, sameOrigin } from '../validation.js';
 import { verifyTurnstile, sendWithAcs } from '../contact.js';
-import { loadCatalog, salesOpen, packageOpen, priceOrder } from './catalog.js';
+import { loadCatalog, salesOpen, packageOpen, priceOrder, addFeeCoverage } from './catalog.js';
 import { tableStore } from './store.js';
 import { squareClient, validSignature } from './square.js';
 import {
@@ -89,13 +89,14 @@ export function availabilityHandler(o = {}) {
       open: open && left > 0,
       soldOut: open && left === 0,
       capacity: catalog.capacity,
+      feeCoveragePercent: catalog.feeCoveragePercent,
       seatsLeft: left,
       packages: [...catalog.packages.values()].map((p) => ({ id: p.id, seats: p.seats, available: open && packageOpen(p, new Date(now)) && (left ?? 0) >= p.seats }))
     });
   };
 }
 
-// POST /api/tickets/checkout { items: {id: qty}, buyer: {...}, guests, notes, token }
+// POST /api/tickets/checkout { items: {id: qty}, coverFees, buyer: {...}, guests, notes, token }
 // Holds the seats, records the order and returns the Square checkout URL.
 export function checkoutHandler(o = {}) {
   const d = deps(o);
@@ -112,6 +113,7 @@ export function checkoutHandler(o = {}) {
       if (body.website) throw new Error('Unable to accept this order.'); // honeypot
       buyer = buyerFrom(body);
       priced = priceOrder(catalog, body.items, new Date(now));
+      if (body.coverFees === true) priced = addFeeCoverage(catalog, priced);
       guests = parseGuests(paragraph(body.guests, 'Guest names', 3000));
       notes = paragraph(body.notes, 'Notes', 1000);
     } catch (error) {
