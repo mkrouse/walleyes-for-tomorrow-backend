@@ -161,7 +161,7 @@ test('checkout -> Square -> webhook -> numbered tickets and emails', async () =>
   const donation = JSON.stringify({ type: 'payment.updated', data: { object: { payment: { id: 'p2', status: 'COMPLETED', order_id: 'donation' } } } });
   assert.equal((await hook(donation)).status, 200);
 
-  const roster = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster?format=csv', { headers: { Authorization: 'Bearer gh' } }));
+  const roster = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster?format=csv', { headers: { 'X-GitHub-Token': 'gh' } }));
   assert.equal(roster.status, 200);
   assert.equal(roster.body.trim().split('\r\n').length, 1 + 8 + 1);
 });
@@ -179,12 +179,12 @@ test('checkout refuses other origins, bad input and sold-out orders', async () =
 test('roster and manual orders need board GitHub access', async () => {
   const deny = async () => ({ ok: true, json: async () => ({ permissions: { push: false } }) });
   const opts = { env, catalog, store: memoryStore(), request: deny, now: () => NOW };
-  const res = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { Authorization: 'Bearer nope' } }));
+  const res = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { 'X-GitHub-Token': 'nope' } }));
   assert.equal(res.status, 401);
 
   const store = memoryStore();
   const ok = { env, catalog, store, request: turnstileOk, now: () => NOW, send: async () => {} };
-  const req = new Request('https://chapter.example/api/tickets/manual', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, Authorization: 'Bearer board' }, body: JSON.stringify({ source: 'comp', buyer: { name: 'Guest Speaker' }, items: { individual: 2 } }) });
+  const req = new Request('https://chapter.example/api/tickets/manual', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, 'X-GitHub-Token': 'board' }, body: JSON.stringify({ source: 'comp', buyer: { name: 'Guest Speaker' }, items: { individual: 2 } }) });
   const made = await manualOrderHandler(ok)(req);
   assert.equal(made.status, 200, JSON.stringify(made.jsonBody));
   assert.equal(made.jsonBody.order.totalCents, 0);
@@ -197,7 +197,7 @@ test('a mailed check is recorded as sold and the buyer gets a check confirmation
   const sent = [];
   const ok = { env, catalog, store, request: turnstileOk, now: () => NOW, send: async (m) => { sent.push(m); } };
   const post = (body) => manualOrderHandler(ok)(new Request('https://chapter.example/api/tickets/manual', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, Authorization: 'Bearer board' }, body: JSON.stringify(body)
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, 'X-GitHub-Token': 'board' }, body: JSON.stringify(body)
   }));
 
   const noEmail = await post({ source: 'check', checkNumber: '1042', sendEmail: true, buyer: { name: 'Lee Reed' }, items: { individual: 2 } });
@@ -250,7 +250,7 @@ test('TICKETS_NOTIFY adds a recipient to the chapter notice without dropping the
   const notifyEnv = { ...env, TICKETS_NOTIFY: 'Treasurer@Chapter.example' };
   const ok = { env: notifyEnv, catalog, store, request: turnstileOk, now: () => NOW, send: async (m) => { sent.push(m); } };
   const res = await manualOrderHandler(ok)(new Request('https://chapter.example/api/tickets/manual', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, Authorization: 'Bearer board' },
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, 'X-GitHub-Token': 'board' },
     body: JSON.stringify({ source: 'comp', sendEmail: true, buyer: { name: 'Guest', email: 'guest@example.org' }, items: { individual: 1 } })
   }));
   assert.equal(res.status, 200, JSON.stringify(res.jsonBody));
@@ -301,8 +301,23 @@ test('checkout with coverFees charges the donation through Square and reports it
   assert.match(sent[0].content.plainText, /covering the card processing fees/);
   assert.match(sent[0].content.plainText, /raffle packages are ready/);
 
-  const roster = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { Authorization: 'Bearer board' } }));
+  const roster = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { 'X-GitHub-Token': 'board' } }));
   assert.equal(roster.jsonBody.summary.feeCoverageCents, 2400);
   assert.equal(roster.jsonBody.summary.revenueCents, 62400);
   assert.equal(roster.jsonBody.summary.byPackage['Card fee coverage (donation)'], undefined);
+});
+
+test('board access reads the X-GitHub-Token header, not Authorization', async () => {
+  const store = memoryStore();
+  const seen = [];
+  const request = async (url, init) => { seen.push(init?.headers?.Authorization); return { ok: true, json: async () => ({ permissions: { push: true } }) }; };
+  const opts = { env, catalog, store, request, now: () => NOW };
+  const viaAuth = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { Authorization: 'Bearer swa-replaced' } }));
+  assert.equal(viaAuth.status, 401);
+  assert.equal(seen.length, 0);
+  const none = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster'));
+  assert.equal(none.status, 401);
+  const ok = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { 'X-GitHub-Token': 'gho_board' } }));
+  assert.equal(ok.status, 200);
+  assert.deepEqual(seen, ['Bearer gho_board']);
 });
