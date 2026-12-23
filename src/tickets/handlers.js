@@ -257,8 +257,9 @@ export function orderStatusHandler(o = {}) {
 // Board access: a GitHub token sent in the X-GitHub-Token header (Static Web Apps
 // replaces the Authorization header before it reaches the managed API). Two kinds:
 // - editors: the token Decap keeps after /admin sign-in, with push access to the website repo;
-// - ticket helpers: anyone whose GitHub username is in the banquet entry's ticketHelpers
-//   list. They sign in on the ticket page itself with a no-scope token and need no repo access.
+// - ticket helpers: anyone whose GitHub username, or a verified email on their GitHub
+//   account, is in the banquet entry's ticketHelpers list. They sign in on the ticket page
+//   itself with a user:email token and need no repo access.
 // Returns { ok, login, editor }. Results are cached for 10 minutes; the helper list itself is
 // checked on every request, so a removal takes effect with the next deploy.
 const adminCache = new Map();
@@ -273,7 +274,7 @@ export async function boardAccess(req, env, request = fetch, now = Date.now(), h
   let hit = adminCache.get(key);
   if (!hit || hit.expires <= now) {
     const repo = env.TICKETS_ADMIN_REPO || 'mkrouse/walleyes-for-tomorrow';
-    let editor = false, login = '';
+    let editor = false, login = '', emails = [];
     try {
       const res = await gh(request, `/repos/${repo}`, token);
       editor = res.ok && (await res.json()).permissions?.push === true;
@@ -283,11 +284,18 @@ export async function boardAccess(req, env, request = fetch, now = Date.now(), h
         const res = await gh(request, '/user', token);
         login = res.ok ? String((await res.json()).login || '') : '';
       } catch { login = ''; }
+      if (login) {
+        try {
+          const res = await gh(request, '/user/emails?per_page=100', token);
+          const list = res.ok ? await res.json() : [];
+          emails = Array.isArray(list) ? list.filter((e) => e?.verified === true && e.email).map((e) => String(e.email).toLowerCase()) : [];
+        } catch { emails = []; }
+      }
     }
-    hit = { editor, login, expires: now + 10 * 60000 };
+    hit = { editor, login, emails, expires: now + 10 * 60000 };
     adminCache.set(key, hit);
   }
-  const helper = Boolean(hit.login) && helpers.has(hit.login.toLowerCase());
+  const helper = Boolean(hit.login) && (helpers.has(hit.login.toLowerCase()) || hit.emails.some((e) => helpers.has(e)));
   return { ok: hit.editor || helper, editor: hit.editor, login: hit.login };
 }
 export async function isAdmin(req, env, request = fetch, now = Date.now(), helpers) {
@@ -296,7 +304,7 @@ export async function isAdmin(req, env, request = fetch, now = Date.now(), helpe
 
 const SIGN_IN = 'Sign in with GitHub on this page first.';
 function denied(access) {
-  if (access.login) return reply(403, { error: `The GitHub account ${access.login} isn't on the ticket page list yet. Ask the banquet chair to add it.`, login: access.login });
+  if (access.login) return reply(403, { error: `The GitHub account ${access.login} isn't on the ticket page list yet. Ask the banquet chair to add your GitHub username or the email address on your GitHub account.`, login: access.login });
   return reply(401, { error: SIGN_IN });
 }
 

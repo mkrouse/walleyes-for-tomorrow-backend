@@ -409,5 +409,31 @@ test('ticket helpers on the banquet list get the ticket page without repo access
   const removed = { ...opts, catalog: buildCatalog({ ...banquet, ticketHelpers: ['second'] }) };
   const after = await rosterHandler(removed)(new Request('https://chapter.example/api/tickets/roster', { headers: { 'X-GitHub-Token': 'helper-token' } }));
   assert.equal(after.status, 403);
-  assert.equal(calls.filter((c) => c.startsWith('Bearer helper-token')).length, 2); // repo + /user, cached after
+  assert.equal(calls.filter((c) => c.startsWith('Bearer helper-token')).length, 3); // repo + /user + /user/emails, cached after
+});
+
+test('ticket helpers can be listed by email, matched only against verified GitHub emails', async () => {
+  const listed = buildCatalog({ ...banquet, ticketHelpers: ['Tom.Helper@Example.org', 'brad@example.net', 'not an email@'] });
+  assert.deepEqual([...listed.helpers], ['tom.helper@example.org', 'brad@example.net']);
+  const accounts = {
+    'Bearer tom': { login: 'tomk', emails: [{ email: 'tom.helper@example.org', verified: true }] },
+    'Bearer unverified': { login: 'brad-b', emails: [{ email: 'brad@example.net', verified: false }] },
+    'Bearer noscope': { login: 'someone', emails: null }
+  };
+  const request = async (url, init) => {
+    const a = accounts[init.headers.Authorization];
+    const path = new URL(url).pathname;
+    if (path === '/user') return { ok: true, json: async () => ({ login: a.login }) };
+    if (path === '/user/emails') return a.emails ? { ok: true, json: async () => a.emails } : { ok: false, json: async () => ({ message: 'Not Found' }) };
+    return { ok: false, json: async () => ({ message: 'Not Found' }) };
+  };
+  const opts = { env, catalog: listed, store: memoryStore(), request, now: () => NOW };
+  const roster = (token) => rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { 'X-GitHub-Token': token } }));
+  const tom = await roster('tom');
+  assert.equal(tom.status, 200);
+  assert.deepEqual(tom.jsonBody.access, { editor: false, login: 'tomk' });
+  assert.equal((await roster('unverified')).status, 403);
+  const noscope = await roster('noscope');
+  assert.equal(noscope.status, 403);
+  assert.match(noscope.jsonBody.error, /username or the email address on your GitHub account/);
 });
