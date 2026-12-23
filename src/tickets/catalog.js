@@ -8,6 +8,8 @@ import { readFileSync } from 'node:fs';
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 export const MAX_SEATS_PER_ORDER = 40;
+export const FEE_LINE_ID = 'fee-coverage';
+export const FEE_LINE_NAME = 'Card fee coverage (donation)';
 export const MAX_QTY_PER_PACKAGE = 20;
 
 /** Today's date in Green Bay as YYYY-MM-DD. */
@@ -29,7 +31,7 @@ function money(value) {
 export function buildCatalog(banquet) {
   const packages = new Map();
   for (const p of banquet?.packages ?? []) {
-    if (!p?.id || !/^[a-z0-9-]{1,40}$/.test(p.id) || packages.has(p.id)) throw new Error(`Bad package id: ${p?.id}`);
+    if (!p?.id || !/^[a-z0-9-]{1,40}$/.test(p.id) || p.id === FEE_LINE_ID || packages.has(p.id)) throw new Error(`Bad package id: ${p?.id}`);
     const seats = Number(p.seats ?? 0);
     if (!Number.isInteger(seats) || seats < 0 || seats > 20) throw new Error(`Bad seats for ${p.id}`);
     packages.set(p.id, {
@@ -41,6 +43,8 @@ export function buildCatalog(banquet) {
     });
   }
   const capacity = Number(banquet?.seatCapacity ?? 0);
+  // Optional donation that covers card fees, as a percent of the ticket subtotal. 0 turns it off.
+  const fee = Number(banquet?.feeCoveragePercent ?? 0);
   return {
     title: String(banquet?.title || 'Banquet'),
     date: banquet?.date || '',
@@ -49,6 +53,7 @@ export function buildCatalog(banquet) {
     onSale: banquet?.ticketStatus === 'On sale',
     orderDeadline: DATE.test(banquet?.orderDeadline ?? '') ? banquet.orderDeadline : '',
     capacity: Number.isInteger(capacity) && capacity > 0 ? capacity : 0,
+    feeCoveragePercent: Number.isFinite(fee) && fee > 0 && fee <= 10 ? fee : 0,
     packages
   };
 }
@@ -88,6 +93,22 @@ export function priceOrder(catalog, items, now = new Date()) {
   const seats = lines.reduce((n, l) => n + l.seats, 0);
   if (seats > MAX_SEATS_PER_ORDER) throw new Error(`Online orders are limited to ${MAX_SEATS_PER_ORDER} seats. Please contact the chapter for larger groups.`);
   return { lines, seats, totalCents: lines.reduce((n, l) => n + l.totalCents, 0) };
+}
+
+/** The fee coverage donation for a ticket subtotal, in cents, rounded to the nearest cent. */
+export function feeCoverageCents(catalog, subtotalCents) {
+  return catalog.feeCoveragePercent > 0 ? Math.round((subtotalCents * catalog.feeCoveragePercent) / 100) : 0;
+}
+
+/**
+ * Adds the buyer's optional card fee coverage donation as its own line. It takes no seat
+ * and is worked out here from the ticket subtotal, never taken from the browser.
+ */
+export function addFeeCoverage(catalog, priced) {
+  const cents = feeCoverageCents(catalog, priced.totalCents);
+  if (!cents) return priced;
+  const line = { id: FEE_LINE_ID, name: FEE_LINE_NAME, qty: 1, priceCents: cents, seats: 0, totalCents: cents };
+  return { ...priced, lines: [...priced.lines, line], totalCents: priced.totalCents + cents, feeCoverageCents: cents };
 }
 
 export const dollars = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: cents % 100 ? 2 : 0, maximumFractionDigits: 2 })}`;

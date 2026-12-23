@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { buildCatalog, priceOrder, salesOpen } from '../src/tickets/catalog.js';
+import { buildCatalog, priceOrder, salesOpen, addFeeCoverage, feeCoverageCents } from '../src/tickets/catalog.js';
 import { memoryStore } from '../src/tickets/store.js';
 import { holdSeats, confirmPaid, markRefunded, ticketsFor, rosterCsv, SoldOut, ticketPrefix } from '../src/tickets/orders.js';
 import { validSignature } from '../src/tickets/square.js';
@@ -257,4 +257,52 @@ test('TICKETS_NOTIFY adds a recipient to the chapter notice without dropping the
   assert.equal(sent.length, 2);
   assert.deepEqual(sent[0].recipients.bcc, [{ address: 'board@chapter.example' }]);
   assert.deepEqual(sent[1].recipients.to, [{ address: 'board@chapter.example' }, { address: 'Treasurer@Chapter.example' }]);
+});
+
+test('fee coverage donation: 4% of the ticket subtotal, its own seatless line, off unless set', () => {
+  const withFee = buildCatalog({ ...banquet, feeCoveragePercent: 4 });
+  const priced = addFeeCoverage(withFee, priceOrder(withFee, { individual: 3 }));
+  assert.equal(feeCoverageCents(withFee, 22500), 900);
+  assert.equal(priced.totalCents, 23400);
+  assert.equal(priced.seats, 3);
+  assert.deepEqual(priced.lines.at(-1), { id: 'fee-coverage', name: 'Card fee coverage (donation)', qty: 1, priceCents: 900, seats: 0, totalCents: 900 });
+  assert.equal(feeCoverageCents(withFee, 7500), 300);
+  assert.equal(feeCoverageCents(withFee, 1999), 80); // rounded to the nearest cent
+  assert.equal(addFeeCoverage(catalog, priceOrder(catalog, { individual: 1 })).totalCents, 7500); // no setting, no fee
+  assert.equal(buildCatalog({ ...banquet, feeCoveragePercent: 50 }).feeCoveragePercent, 0);
+  assert.throws(() => buildCatalog({ ...banquet, packages: [{ id: 'fee-coverage', name: 'x', price: 1, seats: 0 }] }), /Bad package id/);
+  assert.throws(() => priceOrder(withFee, { 'fee-coverage': 1 }), /no longer offered/);
+});
+
+test('checkout with coverFees charges the donation through Square and reports it separately', async () => {
+  const withFee = buildCatalog({ ...banquet, feeCoveragePercent: 4 });
+  const store = memoryStore(), square = fakeSquare(), sent = [];
+  const opts = { env, catalog: withFee, store, square, request: turnstileOk, send: async (m) => sent.push(m), now: () => NOW };
+  const avail = await availabilityHandler(opts)(new Request('https://chapter.example/api/tickets/availability'));
+  assert.equal(avail.jsonBody.feeCoveragePercent, 4);
+
+  const plain = await checkoutHandler(opts)(checkoutReq({ items: { individual: 1 }, buyer, token: 'tok' }));
+  assert.equal(square.links[0].order.totalCents, 7500);
+  const res = await checkoutHandler(opts)(checkoutReq({ items: { bronze: 1, 'gun-board': 1 }, coverFees: true, buyer, token: 'tok' }));
+  assert.equal(res.status, 200, JSON.stringify(res.jsonBody));
+  assert.equal(square.links[1].order.totalCents, 62400); // $600 + 4%
+  assert.equal(square.links[1].order.lines.at(-1).priceCents, 2400);
+  assert.equal(square.links[1].order.seats, 2);
+  assert.ok(plain.status === 200);
+
+  const id = res.jsonBody.order;
+  const body = JSON.stringify({ type: 'payment.updated', data: { object: { payment: { id: 'p9', status: 'COMPLETED', order_id: `sq-${id}`, amount_money: { amount: 62400 } } } } });
+  const sig = createHmac('sha256', env.SQUARE_WEBHOOK_SIGNATURE_KEY).update('https://chapter.example/api/square-webhook' + body).digest('base64');
+  assert.equal((await webhookHandler(opts)(new Request('https://chapter.example/api/square-webhook', { method: 'POST', headers: { 'x-square-hmacsha256-signature': sig }, body }))).status, 200);
+  const order = await store.getOrder(id);
+  assert.equal(order.status, 'paid');
+  assert.equal(order.amountMismatch, undefined);
+  assert.match(sent[0].content.plainText, /1 x Card fee coverage \(donation\)  \$24/);
+  assert.match(sent[0].content.plainText, /covering the card processing fees/);
+  assert.match(sent[0].content.plainText, /raffle packages are ready/);
+
+  const roster = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { Authorization: 'Bearer board' } }));
+  assert.equal(roster.jsonBody.summary.feeCoverageCents, 2400);
+  assert.equal(roster.jsonBody.summary.revenueCents, 62400);
+  assert.equal(roster.jsonBody.summary.byPackage['Card fee coverage (donation)'], undefined);
 });
