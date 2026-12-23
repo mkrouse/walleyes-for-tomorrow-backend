@@ -252,11 +252,13 @@ export function orderStatusHandler(o = {}) {
   };
 }
 
-// Board access: the GitHub token Decap keeps after /admin sign-in, checked for
-// write access to the website repo. Results are cached for 10 minutes.
+// Board access: the GitHub token Decap keeps after /admin sign-in, sent in the
+// X-GitHub-Token header (Static Web Apps replaces the Authorization header before
+// it reaches the managed API), checked for write access to the website repo.
+// Results are cached for 10 minutes.
 const adminCache = new Map();
 export async function isAdmin(req, env, request = fetch, now = Date.now()) {
-  const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
+  const token = (req.headers.get('x-github-token') || '').trim();
   if (!token || token.length > 500) return false;
   const key = createHash('sha256').update(token).digest('hex');
   const hit = adminCache.get(key);
