@@ -9,6 +9,9 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 const SCOPES = new Set(['repo', 'public_repo']);
+// The ticket page signs board helpers in with no scopes at all: the token can only read
+// their public profile, which is enough for the API to learn their username.
+const TICKETS_SCOPE = 'tickets';
 
 function configured(env) {
   return Boolean(env.GITHUB_OAUTH_CLIENT_ID && env.GITHUB_OAUTH_CLIENT_SECRET && env.PUBLIC_ORIGIN);
@@ -71,13 +74,14 @@ export function authHandler(env = process.env) {
   return async (req) => {
     if (!configured(env)) return html(503, '<p>Editor sign-in is not configured yet.</p>');
     const url = new URL(req.url);
-    const scope = SCOPES.has(url.searchParams.get('scope')) ? url.searchParams.get('scope') : 'repo';
+    const asked = url.searchParams.get('scope');
+    const scope = asked === TICKETS_SCOPE ? '' : SCOPES.has(asked) ? asked : 'repo';
     const state = makeState(env);
     const authorize = new URL('https://github.com/login/oauth/authorize');
     authorize.search = new URLSearchParams({
       client_id: env.GITHUB_OAUTH_CLIENT_ID,
       redirect_uri: new URL('/api/callback', env.PUBLIC_ORIGIN).href,
-      scope,
+      ...(scope ? { scope } : {}),
       state
     }).toString();
     return {

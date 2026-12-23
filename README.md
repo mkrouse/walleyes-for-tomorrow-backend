@@ -6,13 +6,13 @@ Small Node 22 Azure Functions that run as the **managed API** of the chapter's A
 | --- | --- |
 | `POST /api/contact` | Contact and volunteer forms. Checks the Origin and validates input, then verifies Cloudflare Turnstile for this hostname and form type. Emails the chapter inbox through Azure Communication Services, with Reply-To set to the visitor. |
 | `GET /api/contact-config` | Tells the browser whether the form is open and gives it the Turnstile site key. |
-| `GET /api/auth` | Starts GitHub sign-in for Decap CMS, with a state cookie. |
+| `GET /api/auth` | Starts GitHub sign-in for Decap CMS, with a signed state. `?scope=tickets` asks for no scopes (ticket page helpers). |
 | `GET /api/callback` | Finishes GitHub sign-in and hands the token to `/admin` with `postMessage`, restricted to `PUBLIC_ORIGIN`. |
 | `GET /api/tickets/availability` | Whether online banquet sales are open, and how many seats are left. |
 | `POST /api/tickets/checkout` | Order page: checks Turnstile, holds the seats for 45 minutes, saves the order and returns a Square checkout link. |
 | `POST /api/square-webhook` | Square calls this when a payment completes or is refunded. Verifies Square's signature, marks the order paid, gives every seat a ticket number (WFT27-001...) and emails the buyer (blind copy to `CONTACT_INBOX`) and the chapter. |
 | `GET /api/tickets/order?id=` | The thank-you page: order status and ticket numbers. The random order id is the only key. |
-| `GET /api/tickets/roster` | Board only: every order, or `?format=csv` for a one-row-per-seat roster. |
+| `GET /api/tickets/roster` | Board only (site editors and ticket helpers): every order, or `?format=csv` for a one-row-per-seat roster. |
 | `POST /api/tickets/manual` | Board only: record a mailed check, cash, in-person Square or complimentary order so it counts toward the seat cap. The chapter inbox always gets the order notice. With `sendEmail: true` the buyer also gets a confirmation email, with a blind copy to the chapter inbox. |
 
 ## Banquet tickets
@@ -21,7 +21,9 @@ Packages, prices, the seat cap (`seatCapacity`) and the order deadline come from
 
 - **Seat cap.** One inventory row holds seats sold, active 45-minute holds and the next ticket number. Every change uses the row's ETag, so simultaneous buyers can't oversell. When a hold expires its Square link is deleted. Gun Board packages take no seat.
 - **Card fee coverage.** If the website's banquet entry sets `feeCoveragePercent` (0 to 10; 0 or missing turns it off), the order page offers an optional checkbox. When ticked (`coverFees: true`), the API adds one seatless line, *Card fee coverage (donation)*, worth that percent of the ticket subtotal, rounded to the cent. It is charged through Square with the order, shown in the emails and the CSV, and totalled as `feeCoverageCents` in the roster summary. Board orders never add it.
-- **Board access.** Roster and manual-order calls send the GitHub token Decap stores after `/admin` sign-in, in the `X-GitHub-Token` header (Static Web Apps replaces `Authorization` before it reaches the managed API). It must have push access to `TICKETS_ADMIN_REPO` (default `mkrouse/walleyes-for-tomorrow`).
+- **Board access.** Roster and manual-order calls send a GitHub token in the `X-GitHub-Token` header (Static Web Apps replaces `Authorization` before it reaches the managed API). Two kinds of token get in:
+  - **Site editors:** the token Decap stores after `/admin` sign-in, with push access to `TICKETS_ADMIN_REPO` (default `mkrouse/walleyes-for-tomorrow`).
+  - **Ticket helpers:** board members who should record and check tickets but not edit the site. Their GitHub usernames go in the banquet entry's **Ticket page access** list (`ticketHelpers` in `banquet.json`). They sign in on `/admin/tickets/` itself, which asks GitHub for no scopes (`/api/auth?scope=tickets`), so the token can only read their public profile. They need no repo access. Adding or removing a name takes effect with the next website deploy. Anyone else signed in gets a 403 that names their account.
 - **Square setup.** In the Square Developer Console, create an application on the chapter's account. Copy its production access token and the location id. Under Webhooks, add a subscription to `<PUBLIC_ORIGIN>/api/square-webhook` for `payment.created`, `payment.updated`, `refund.created` and `refund.updated`, and copy its signature key. Try it end to end with `SQUARE_ENVIRONMENT=sandbox` and sandbox credentials first.
 
 Related repositories:

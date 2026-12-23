@@ -254,28 +254,50 @@ export function orderStatusHandler(o = {}) {
   };
 }
 
-// Board access: the GitHub token Decap keeps after /admin sign-in, sent in the
-// X-GitHub-Token header (Static Web Apps replaces the Authorization header before
-// it reaches the managed API), checked for write access to the website repo.
-// Results are cached for 10 minutes.
+// Board access: a GitHub token sent in the X-GitHub-Token header (Static Web Apps
+// replaces the Authorization header before it reaches the managed API). Two kinds:
+// - editors: the token Decap keeps after /admin sign-in, with push access to the website repo;
+// - ticket helpers: anyone whose GitHub username is in the banquet entry's ticketHelpers
+//   list. They sign in on the ticket page itself with a no-scope token and need no repo access.
+// Returns { ok, login, editor }. Results are cached for 10 minutes; the helper list itself is
+// checked on every request, so a removal takes effect with the next deploy.
 const adminCache = new Map();
-export async function isAdmin(req, env, request = fetch, now = Date.now()) {
+const gh = (request, path, token) => request(`https://api.github.com${path}`, {
+  headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'wft-tickets' },
+  signal: AbortSignal.timeout(8000)
+});
+export async function boardAccess(req, env, request = fetch, now = Date.now(), helpers = new Set()) {
   const token = (req.headers.get('x-github-token') || '').trim();
-  if (!token || token.length > 500) return false;
+  if (!token || token.length > 500) return { ok: false };
   const key = createHash('sha256').update(token).digest('hex');
-  const hit = adminCache.get(key);
-  if (hit && hit.expires > now) return hit.ok;
-  const repo = env.TICKETS_ADMIN_REPO || 'mkrouse/walleyes-for-tomorrow';
-  let ok = false;
-  try {
-    const res = await request(`https://api.github.com/repos/${repo}`, {
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'wft-tickets' },
-      signal: AbortSignal.timeout(8000)
-    });
-    ok = res.ok && (await res.json()).permissions?.push === true;
-  } catch { ok = false; }
-  adminCache.set(key, { ok, expires: now + 10 * 60000 });
-  return ok;
+  let hit = adminCache.get(key);
+  if (!hit || hit.expires <= now) {
+    const repo = env.TICKETS_ADMIN_REPO || 'mkrouse/walleyes-for-tomorrow';
+    let editor = false, login = '';
+    try {
+      const res = await gh(request, `/repos/${repo}`, token);
+      editor = res.ok && (await res.json()).permissions?.push === true;
+    } catch { editor = false; }
+    if (!editor) {
+      try {
+        const res = await gh(request, '/user', token);
+        login = res.ok ? String((await res.json()).login || '') : '';
+      } catch { login = ''; }
+    }
+    hit = { editor, login, expires: now + 10 * 60000 };
+    adminCache.set(key, hit);
+  }
+  const helper = Boolean(hit.login) && helpers.has(hit.login.toLowerCase());
+  return { ok: hit.editor || helper, editor: hit.editor, login: hit.login };
+}
+export async function isAdmin(req, env, request = fetch, now = Date.now(), helpers) {
+  return (await boardAccess(req, env, request, now, helpers)).ok;
+}
+
+const SIGN_IN = 'Sign in with GitHub on this page first.';
+function denied(access) {
+  if (access.login) return reply(403, { error: `The GitHub account ${access.login} isn't on the ticket page list yet. Ask the banquet chair to add it.`, login: access.login });
+  return reply(401, { error: SIGN_IN });
 }
 
 // GET /api/tickets/roster  (board only)  JSON, or ?format=csv
@@ -283,8 +305,9 @@ export function rosterHandler(o = {}) {
   const d = deps(o);
   return async (req) => {
     if (!d.env.TICKETS_STORAGE_CONNECTION && !o.store) return reply(503, { error: 'Ticket storage is not set up yet.' });
-    if (!await isAdmin(req, d.env, d.request, d.now())) return reply(401, { error: 'Sign in at /admin with a board GitHub account first.' });
     const catalog = value(d.catalog);
+    const access = await boardAccess(req, d.env, d.request, d.now(), catalog.helpers);
+    if (!access.ok) return denied(access);
     const store = value(d.store);
     const prefix = ticketPrefix(catalog.date);
     const [orders, { doc }] = await Promise.all([store.listOrders(), store.getInventory()]);
@@ -297,6 +320,7 @@ export function rosterHandler(o = {}) {
     }
     const shown = orders.filter((x) => x.status !== 'cancelled' && x.status !== 'expired').sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return reply(200, {
+      access: { editor: access.editor, ...(access.login ? { login: access.login } : {}) },
       summary: summary(orders, doc, catalog.capacity, d.now()),
       orders: shown.map((x) => ({ ...x, tickets: ticketsFor(x, prefix) }))
     });
@@ -313,8 +337,9 @@ export function manualOrderHandler(o = {}) {
     const { env } = d;
     if (!env.TICKETS_STORAGE_CONNECTION && !o.store) return reply(503, { error: 'Ticket storage is not set up yet.' });
     if (!sameOrigin(req.headers.get('origin'), env.PUBLIC_ORIGIN)) return reply(403, { error: 'Request not allowed.' });
-    if (!await isAdmin(req, env, d.request, d.now())) return reply(401, { error: 'Sign in at /admin with a board GitHub account first.' });
     const catalog = value(d.catalog);
+    const access = await boardAccess(req, env, d.request, d.now(), catalog.helpers);
+    if (!access.ok) return denied(access);
     const now = d.now();
     let body, order, sendEmail;
     try {
