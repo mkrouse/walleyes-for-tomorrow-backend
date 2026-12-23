@@ -8,6 +8,10 @@ import { readFileSync } from 'node:fs';
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 export const MAX_SEATS_PER_ORDER = 40;
+/** Gun Board packages carry no seat, so online they must come with a banquet ticket. */
+export const GUN_BOARD_ID = 'gun-board';
+export const GUN_BOARD_NEEDS_SEAT = 'Gun Board packages require a banquet ticket in the same order. Already have a ticket and want more? Contact Tom Kraft.';
+
 export const FEE_LINE_ID = 'fee-coverage';
 export const FEE_LINE_NAME = 'Card fee coverage (donation)';
 export const MAX_QTY_PER_PACKAGE = 20;
