@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { line, paragraph, emailAddress, sameOrigin } from '../validation.js';
 import { verifyTurnstile, sendWithAcs } from '../contact.js';
-import { loadCatalog, salesOpen, packageOpen, priceOrder, addFeeCoverage } from './catalog.js';
+import { loadCatalog, salesOpen, packageOpen, priceOrder, addFeeCoverage, GUN_BOARD_ID, GUN_BOARD_NEEDS_SEAT } from './catalog.js';
 import { tableStore } from './store.js';
 import { squareClient, validSignature } from './square.js';
 import {
@@ -113,6 +113,8 @@ export function checkoutHandler(o = {}) {
       if (body.website) throw new Error('Unable to accept this order.'); // honeypot
       buyer = buyerFrom(body);
       priced = priceOrder(catalog, body.items, new Date(now));
+      // Online only: the board's manual order form still records Gun Board-only orders.
+      if (priced.seats === 0 && priced.lines.some((l) => l.id === GUN_BOARD_ID)) throw new Error(GUN_BOARD_NEEDS_SEAT);
       if (body.coverFees === true) priced = addFeeCoverage(catalog, priced);
       guests = parseGuests(paragraph(body.guests, 'Guest names', 3000));
       notes = paragraph(body.notes, 'Notes', 1000);

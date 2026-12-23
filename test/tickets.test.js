@@ -321,3 +321,23 @@ test('board access reads the X-GitHub-Token header, not Authorization', async ()
   assert.equal(ok.status, 200);
   assert.deepEqual(seen, ['Bearer gho_board']);
 });
+
+test('online Gun Board orders need a seat, but the board can still record Gun Board only', async () => {
+  const store = memoryStore();
+  const opts = { env, catalog, store, square: fakeSquare(), request: turnstileOk, now: () => NOW, send: async () => {} };
+  const alone = await checkoutHandler(opts)(checkoutReq({ items: { 'gun-board': 2 }, buyer, token: 'tok' }));
+  assert.equal(alone.status, 400);
+  assert.match(alone.jsonBody.error, /require a banquet ticket in the same order/);
+  assert.match(alone.jsonBody.error, /Contact Tom Kraft/);
+  assert.equal((await store.listOrders()).length, 0);
+
+  const withSeat = await checkoutHandler(opts)(checkoutReq({ items: { individual: 1, 'gun-board': 2 }, buyer, token: 'tok' }));
+  assert.equal(withSeat.status, 200, JSON.stringify(withSeat.jsonBody));
+
+  const board = await manualOrderHandler(opts)(new Request('https://chapter.example/api/tickets/manual', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, 'X-GitHub-Token': 'board' },
+    body: JSON.stringify({ source: 'cash', buyer: { name: 'Raffle Only' }, items: { 'gun-board': 1 } })
+  }));
+  assert.equal(board.status, 200, JSON.stringify(board.jsonBody));
+  assert.equal(board.jsonBody.order.seats, 0);
+});
