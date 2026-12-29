@@ -5,7 +5,8 @@ import { buildCatalog, priceOrder, salesOpen, addFeeCoverage, feeCoverageCents }
 import { memoryStore } from '../src/tickets/store.js';
 import { holdSeats, confirmPaid, markRefunded, ticketsFor, rosterCsv, SoldOut, ticketPrefix } from '../src/tickets/orders.js';
 import { validSignature } from '../src/tickets/square.js';
-import { availabilityHandler, checkoutHandler, webhookHandler, orderStatusHandler, rosterHandler, manualOrderHandler } from '../src/tickets/handlers.js';
+import { availabilityHandler, checkoutHandler, webhookHandler, orderStatusHandler, rosterHandler, manualOrderHandler, receiptHandler } from '../src/tickets/handlers.js';
+import { receiptPdf, receivedDate } from '../src/tickets/receipt.js';
 
 const banquet = {
   title: '2027 Annual Fundraising Banquet', date: '2027-03-04', venue: 'The Swan Club', ticketStatus: 'On sale',
@@ -488,4 +489,117 @@ test('the board roster sweeps orphaned pending checkouts, but never a paid one',
   assert.equal((await store.getOrder('orphan')).status, 'expired');
   assert.equal((await store.getOrder('racing')).status, 'pending');
   assert.deepEqual(r.jsonBody.orders.map((o) => o.id).sort(), ['fresh', 'racing']);
+});
+
+test('board check orders get a receipt email with the PDF attached and the date received', async () => {
+  const store = memoryStore();
+  const sent = [];
+  const feeCatalog = buildCatalog({ ...banquet, feeCoveragePercent: 4 });
+  const ok = { env, catalog: feeCatalog, store, request: turnstileOk, now: () => NOW, send: async (m) => { sent.push(m); } };
+  const post = (body) => manualOrderHandler(ok)(new Request('https://chapter.example/api/tickets/manual', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, 'X-GitHub-Token': 'board' }, body: JSON.stringify(body)
+  }));
+  assert.match((await post({ source: 'check', receivedOn: '2027-01-11', buyer: { name: 'Lee Reed' }, items: { individual: 1 } })).jsonBody.error, /future/);
+  assert.match((await post({ source: 'check', receivedOn: 'Jan 5', buyer: { name: 'Lee Reed' }, items: { individual: 1 } })).jsonBody.error, /date the payment/);
+
+  const made = await post({ source: 'check', checkNumber: '1042', receivedOn: '2027-01-08', sendEmail: true, buyer: { name: 'Lee Reed', email: 'lee@example.org' }, items: { individual: 2 } });
+  assert.equal(made.status, 200, JSON.stringify(made.jsonBody));
+  assert.equal(made.jsonBody.order.receivedOn, '2027-01-08');
+  const toBuyer = sent[0];
+  assert.match(toBuyer.content.subject, /^Your banquet receipt: WFT27-001 to WFT27-002/);
+  assert.match(toBuyer.content.plainText, /Received: January 8, 2027/);
+  assert.match(toBuyer.content.plainText, /4% card processing fee does not apply to payments by check/);
+  assert.match(toBuyer.content.plainText, /PDF receipt is attached/);
+  assert.equal(toBuyer.attachments.length, 1);
+  assert.equal(toBuyer.attachments[0].contentType, 'application/pdf');
+  assert.match(toBuyer.attachments[0].name, /^banquet-receipt-WFT27-001-Lee-Reed\.pdf$/);
+  assert.equal(Buffer.from(toBuyer.attachments[0].contentInBase64, 'base64').subarray(0, 5).toString(), '%PDF-');
+  assert.equal(sent[1].attachments, undefined); // the chapter notice stays plain
+  const saved = await store.getOrder(made.jsonBody.order.id);
+  assert.equal(saved.receipts.length, 1);
+  assert.equal(saved.receipts[0].to, 'lee@example.org');
+
+  // Left blank, the date received is today in Green Bay.
+  const cash = await post({ source: 'cash', buyer: { name: 'Walk Up' }, items: { individual: 1 } });
+  assert.equal(cash.jsonBody.order.receivedOn, '2027-01-10');
+  const comp = await post({ source: 'comp', buyer: { name: 'Speaker' }, items: { individual: 1 } });
+  assert.equal(comp.jsonBody.order.receivedOn, undefined);
+});
+
+test('receipt PDF and resend: board only, paid orders only, saves a missing email', async () => {
+  const store = memoryStore();
+  const sent = [];
+  const helperCatalog = buildCatalog({ ...banquet, ticketHelpers: ['tom.helper@example.org'] });
+  const gh = async (url, init) => {
+    const t = init.headers.Authorization;
+    if (url.endsWith('/repos/mkrouse/walleyes-for-tomorrow')) return { ok: true, json: async () => ({ permissions: { push: t === 'Bearer board' } }) };
+    if (url.endsWith('/user')) return t === 'Bearer helper' ? { ok: true, json: async () => ({ login: 'tomk' }) } : { ok: false, json: async () => ({}) };
+    if (url.includes('/user/emails')) return { ok: true, json: async () => [{ email: 'Tom.Helper@example.org', verified: true }] };
+    throw new Error('unexpected ' + url);
+  };
+  const opts = { env, catalog: helperCatalog, store, request: gh, now: () => NOW, send: async (m) => { sent.push(m); } };
+  const made = await manualOrderHandler(opts)(new Request('https://chapter.example/api/tickets/manual', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, 'X-GitHub-Token': 'board' },
+    body: JSON.stringify({ source: 'check', checkNumber: '77', buyer: { name: 'No Email', company: 'Bait & Co' }, items: { individual: 1, 'gun-board': 2 } })
+  }));
+  const id = made.jsonBody.order.id;
+  sent.length = 0;
+  const get = (token, oid = id) => receiptHandler(opts)(new Request(`https://chapter.example/api/tickets/receipt?id=${oid}`, { headers: { 'X-GitHub-Token': token } }));
+  const post = (token, body, origin = env.PUBLIC_ORIGIN) => receiptHandler(opts)(new Request('https://chapter.example/api/tickets/receipt', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin, 'X-GitHub-Token': token }, body: JSON.stringify(body)
+  }));
+
+  assert.equal((await get('')).status, 401);
+  const pdf = await get('helper'); // ticket helpers can print receipts too
+  assert.equal(pdf.status, 200);
+  assert.equal(pdf.headers['Content-Type'], 'application/pdf');
+  assert.match(pdf.headers['Content-Disposition'], /banquet-receipt-WFT27-001-Bait-Co\.pdf/);
+  const text = pdf.body.toString('latin1');
+  assert.match(text, /^%PDF-1\.4/);
+  assert.match(text, /\(RECEIPT\)/);
+  assert.match(text, /\(Check #77\)/);
+  assert.match(text, /\(Bait & Co\)/);
+  assert.match(text, /\(WFT27-001\)/);
+  assert.match(text, /\(\$275\)/);
+  assert.doesNotMatch(text, /Freedom|Vandenberg/);
+  assert.equal((await get('board', 'AAAAAAAAAAAAAAAA')).status, 404);
+
+  assert.equal((await post('board', { id, email: 'buyer@example.org' }, 'https://evil.example')).status, 403);
+  assert.equal((await post('board', { id, email: 'not an email' })).status, 400);
+  const res = await post('helper', { id, email: 'buyer@example.org' });
+  assert.equal(res.status, 200, JSON.stringify(res.jsonBody));
+  assert.equal(sent.length, 1); // receipt only, no second chapter notice
+  assert.equal(sent[0].recipients.to[0].address, 'buyer@example.org');
+  assert.deepEqual(sent[0].recipients.bcc, [{ address: 'board@chapter.example' }]);
+  assert.match(sent[0].content.subject, /Your banquet receipt/);
+  assert.equal(sent[0].attachments[0].contentType, 'application/pdf');
+  const saved = await store.getOrder(id);
+  assert.equal(saved.buyer.email, 'buyer@example.org');
+  assert.equal(saved.receipts.length, 1);
+
+  // A second address doesn't replace the saved one.
+  await post('board', { id, email: 'other@example.org' });
+  assert.equal((await store.getOrder(id)).buyer.email, 'buyer@example.org');
+  assert.equal((await store.getOrder(id)).receipts.length, 2);
+
+  // Unpaid orders have no receipt.
+  await store.putOrder({ ...saved, id: 'PENDINGorder0001', status: 'pending' });
+  assert.equal((await get('board', 'PENDINGorder0001')).status, 409);
+
+  // Mail failing is reported, not hidden.
+  const failing = { ...opts, send: async () => { throw new Error('down'); } };
+  const bad = await receiptHandler(failing)(new Request('https://chapter.example/api/tickets/receipt', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, 'X-GitHub-Token': 'board' }, body: JSON.stringify({ id, email: 'buyer@example.org' })
+  }));
+  assert.equal(bad.status, 502);
+});
+
+test('receipt PDFs run onto more pages for big orders and use the recorded day as a fallback date', () => {
+  const order = { id: 'Big0000000000001', status: 'paid', source: 'check', paidAt: '2027-01-11T03:00:00Z', firstTicket: 1, buyer: { name: 'Big Buyer', company: '' }, guests: [],
+    lines: [{ id: 'gold', name: 'Gold Sponsor', qty: 5, priceCents: 200000, seats: 40, totalCents: 1000000 }], seats: 40, totalCents: 1000000 };
+  assert.equal(receivedDate(order), '2027-01-10'); // 9 PM Jan 10 in Green Bay
+  const text = receiptPdf(order, catalog, 'WFT27').toString('latin1');
+  assert.match(text, /\/Count 2/);
+  assert.match(text, /Page 2 of 2/);
+  assert.match(text, /\(WFT27-040\)/);
 });

@@ -13,7 +13,9 @@ Small Node 22 Azure Functions that run as the **managed API** of the chapter's A
 | `POST /api/square-webhook` | Square calls this when a payment completes or is refunded. Verifies Square's signature, marks the order paid, gives every seat a ticket number (WFT27-001...) and emails the buyer (blind copy to `CONTACT_INBOX`) and the chapter. |
 | `GET /api/tickets/order?id=` | The thank-you page: order status and ticket numbers. The random order id is the only key. |
 | `GET /api/tickets/roster` | Board only (site editors and ticket helpers): every order, or `?format=csv` for a one-row-per-seat roster. |
-| `POST /api/tickets/manual` | Board only: record a mailed check, cash, in-person Square or complimentary order so it counts toward the seat cap. The chapter inbox always gets the order notice. With `sendEmail: true` the buyer also gets a confirmation email, with a blind copy to the chapter inbox. |
+| `POST /api/tickets/manual` | Board only: record a mailed check, cash, in-person Square or complimentary order so it counts toward the seat cap. The chapter inbox always gets the order notice. With `sendEmail: true` the buyer also gets a receipt email (PDF receipt attached), with a blind copy to the chapter inbox. Optional `receivedOn` (YYYY-MM-DD, today in Green Bay if blank) is the date the check or cash came in. |
+| `GET /api/tickets/receipt?id=` | Board only: PDF receipt of purchase for a paid order (buyer, packages, ticket numbers, amount, how and when it was paid). No check payee or mailing address is printed. |
+| `POST /api/tickets/receipt` | Board only: `{ id, email }` emails the receipt with the PDF attached, blind copy to the chapter inbox. Saves the email on the order if it had none, and logs each send on the order (`receipts`). |
 
 ## Banquet tickets
 
