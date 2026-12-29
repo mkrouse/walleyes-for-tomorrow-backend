@@ -437,3 +437,55 @@ test('ticket helpers can be listed by email, matched only against verified GitHu
   assert.equal(noscope.status, 403);
   assert.match(noscope.jsonBody.error, /username or the email address on your GitHub account/);
 });
+
+test('unfinished online checkouts expire off the board page and their Square links close', async () => {
+  const store = memoryStore(), square = fakeSquare();
+  let now = NOW;
+  const opts = { env, catalog, store, square, request: turnstileOk, send: async () => {}, now: () => now };
+  const started = await checkoutHandler(opts)(checkoutReq({ items: { individual: 2 }, buyer, token: 't' }));
+  assert.equal(started.status, 200);
+  const roster = () => rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { 'X-GitHub-Token': 'board' } }));
+
+  // While the hold lasts it shows as being paid, and nothing is closed.
+  let r = await roster();
+  assert.equal(r.jsonBody.orders.length, 1);
+  assert.equal(r.jsonBody.summary.seatsHeld, 2);
+  assert.deepEqual(square.deleted, []);
+
+  // A board order after the hold ran out used to drop the hold and leave the order pending.
+  now = NOW + 46 * 60000;
+  const board = await manualOrderHandler(opts)(new Request('https://chapter.example/api/tickets/manual', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, 'X-GitHub-Token': 'board' },
+    body: JSON.stringify({ source: 'check', checkNumber: '1001', buyer: { name: 'Pat Angler', email: 'pat@example.org' }, items: { individual: 2 } })
+  }));
+  assert.equal(board.status, 200);
+  assert.deepEqual(square.deleted, ['link0']);
+  assert.equal((await store.getOrder(started.jsonBody.order)).status, 'expired');
+
+  r = await roster();
+  assert.deepEqual(r.jsonBody.orders.map((o) => [o.source, o.status]), [['check', 'paid']]);
+  assert.equal(r.jsonBody.summary.seatsSold, 2);
+  assert.equal(r.jsonBody.summary.seatsHeld, 0);
+});
+
+test('the board roster sweeps orphaned pending checkouts, but never a paid one', async () => {
+  const store = memoryStore(), square = fakeSquare();
+  const at = (min) => new Date(NOW + min * 60000).toISOString();
+  // Orphan: pending, no hold left in the inventory (it was dropped earlier).
+  await store.putOrder({ id: 'orphan', status: 'pending', source: 'online', createdAt: at(-120), paymentLinkId: 'L-orphan', buyer, lines: priceOrder(catalog, { individual: 1 }).lines, seats: 1, totalCents: 7500 });
+  // Fresh: still inside its hold.
+  await store.putOrder({ id: 'fresh', status: 'pending', source: 'online', createdAt: at(-10), paymentLinkId: 'L-fresh', buyer, lines: priceOrder(catalog, { individual: 1 }).lines, seats: 1, totalCents: 7500 });
+  await holdSeats(store, { orderId: 'fresh', seats: 1, capacity: 350, now: NOW - 10 * 60000 });
+  // Paid by Square at the last moment: inventory already assigned, order row not yet updated.
+  await store.putOrder({ id: 'racing', status: 'pending', source: 'online', createdAt: at(-120), paymentLinkId: 'L-racing', buyer, lines: priceOrder(catalog, { individual: 1 }).lines, seats: 1, totalCents: 7500 });
+  const { doc, etag } = await store.getInventory();
+  doc.assigned.racing = 1; doc.nextTicket = 2; doc.seatsSold = 1;
+  await store.putInventory(doc, etag);
+
+  const opts = { env, catalog, store, square, request: turnstileOk, now: () => NOW };
+  const r = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { 'X-GitHub-Token': 'board' } }));
+  assert.deepEqual(square.deleted, ['L-orphan']);
+  assert.equal((await store.getOrder('orphan')).status, 'expired');
+  assert.equal((await store.getOrder('racing')).status, 'pending');
+  assert.deepEqual(r.jsonBody.orders.map((o) => o.id).sort(), ['fresh', 'racing']);
+});

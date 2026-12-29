@@ -123,6 +123,20 @@ export async function markRefunded(store, orderId, { refundedCents, now = Date.n
   return order;
 }
 
+/**
+ * Online orders whose checkout was started but never paid, and whose seat hold has run out.
+ * Normally the next checkout closes these, but a hold can also be dropped by a board order
+ * (or simply sit there when nobody else orders), so the board roster sweeps them too.
+ * Skips anything Square has already confirmed (doc.assigned) and gives a few extra minutes
+ * past the hold so a payment finishing right at the end is never cut off.
+ */
+export function staleCheckouts(orders, doc, now = Date.now(), minutes = HOLD_MINUTES + 5) {
+  const { active } = splitHolds(doc, now);
+  return orders.filter((o) => o.status === 'pending' && o.source === 'online'
+    && !(o.id in active) && !(o.id in (doc.assigned ?? {}))
+    && Date.parse(o.createdAt) + minutes * 60000 <= now);
+}
+
 export async function markExpired(store, orderIds) {
   for (const id of orderIds) {
     const order = await store.getOrder(id);

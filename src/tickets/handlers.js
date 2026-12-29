@@ -7,7 +7,7 @@ import { tableStore } from './store.js';
 import { squareClient, validSignature } from './square.js';
 import {
   SoldOut, newOrderId, holdSeats, setHoldLink, releaseHold, confirmPaid, markRefunded, markExpired,
-  seatsLeft, ticketPrefix, parseGuests, ticketsFor, rosterCsv, summary
+  staleCheckouts, seatsLeft, ticketPrefix, parseGuests, ticketsFor, rosterCsv, summary
 } from './orders.js';
 import { confirmationEmail, chapterNotice } from './email.js';
 
@@ -70,6 +70,19 @@ async function closeExpired(d, store, expired, context) {
   if (!ids.length) return;
   for (const h of Object.values(expired)) if (h.linkId) await d.square.deletePaymentLink(h.linkId).catch((e) => context?.warn?.('delete link failed', e.message));
   await markExpired(store, ids).catch((e) => context?.warn?.('mark expired failed', e.message));
+}
+
+/**
+ * Marks unpaid online checkouts whose hold ran out as expired and closes their Square
+ * links, so they drop off the board page and the buyer can't pay later by accident
+ * (for example after switching to a mailed check). Returns the ids it expired.
+ */
+async function sweepStale(d, store, orders, doc, now, context) {
+  const stale = staleCheckouts(orders, doc, now);
+  if (!stale.length) return new Set();
+  for (const o of stale) if (o.paymentLinkId) await d.square.deletePaymentLink(o.paymentLinkId).catch((e) => context?.warn?.('delete link failed', e.message));
+  await markExpired(store, stale.map((o) => o.id)).catch((e) => context?.warn?.('mark expired failed', e.message));
+  return new Set(stale.map((o) => o.id));
 }
 
 // GET /api/tickets/availability
@@ -311,14 +324,16 @@ function denied(access) {
 // GET /api/tickets/roster  (board only)  JSON, or ?format=csv
 export function rosterHandler(o = {}) {
   const d = deps(o);
-  return async (req) => {
+  return async (req, context) => {
     if (!d.env.TICKETS_STORAGE_CONNECTION && !o.store) return reply(503, { error: 'Ticket storage is not set up yet.' });
     const catalog = value(d.catalog);
     const access = await boardAccess(req, d.env, d.request, d.now(), catalog.helpers);
     if (!access.ok) return denied(access);
     const store = value(d.store);
     const prefix = ticketPrefix(catalog.date);
-    const [orders, { doc }] = await Promise.all([store.listOrders(), store.getInventory()]);
+    const [listed, { doc }] = await Promise.all([store.listOrders(), store.getInventory()]);
+    const expiredNow = await sweepStale(d, store, listed, doc, d.now(), context);
+    const orders = listed.map((x) => (expiredNow.has(x.id) ? { ...x, status: 'expired' } : x));
     if (new URL(req.url).searchParams.get('format') === 'csv') {
       return {
         status: 200,
@@ -378,8 +393,9 @@ export function manualOrderHandler(o = {}) {
     }
     const store = value(d.store);
     try {
-      await holdSeats(store, { orderId: order.id, seats: order.seats, capacity: catalog.capacity, now });
+      const { expired } = await holdSeats(store, { orderId: order.id, seats: order.seats, capacity: catalog.capacity, now });
       await store.putOrder(order);
+      await closeExpired(d, store, expired, context);
       const { order: paid, newlyPaid } = await confirmPaid(store, order.id, { capacity: catalog.capacity, now });
       const emailed = newlyPaid ? await notify(d, paid, catalog, ticketPrefix(catalog.date), context, { buyer: sendEmail }) : false;
       return reply(200, { emailed, order: { ...paid, tickets: ticketsFor(paid, ticketPrefix(catalog.date)) } });
