@@ -82,3 +82,24 @@ export function chapterNotice(order, prefix) {
     ].filter((x) => x !== '' ? Boolean(x) : true).join('\n')
   };
 }
+
+export function cancelNotice(order, prefix) {
+  const numbers = (order.firstTicket && order.seats) ? `${prefix}-${String(order.firstTicket).padStart(3, '0')}${order.seats > 1 ? ` to ${prefix}-${String(order.firstTicket + order.seats - 1).padStart(3, '0')}` : ''}` : '';
+  return {
+    subject: `Banquet order cancelled: ${order.buyer.company || order.buyer.name}, ${order.seats} seat${order.seats === 1 ? '' : 's'}, ${dollars(order.totalCents)}`,
+    plainText: [
+      `This board order was cancelled on the ticket page${order.cancelledBy ? ` by ${order.cancelledBy}` : ''}. Its seats are free again and it no longer counts in the totals or lists.`,
+      '',
+      `Buyer: ${order.buyer.name}${order.buyer.company ? ` (${order.buyer.company})` : ''}`,
+      order.buyer.email && `Email: ${order.buyer.email}`,
+      `Paid by: ${paidBy(order)}`,
+      ...order.lines.map((l) => `${l.qty} x ${l.name}  ${dollars(l.totalCents)}`),
+      `Total: ${dollars(order.totalCents)}`,
+      numbers && `Ticket numbers (not reused): ${numbers}`,
+      order.cancelReason && `Reason: ${order.cancelReason}`,
+      `Order ${order.id}`,
+      '',
+      'The buyer was not emailed.'
+    ].filter((x) => x !== '' ? Boolean(x) : true).join('\n')
+  };
+}

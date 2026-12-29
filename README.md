@@ -16,6 +16,7 @@ Small Node 22 Azure Functions that run as the **managed API** of the chapter's A
 | `POST /api/tickets/manual` | Board only: record a mailed check, cash, in-person Square or complimentary order so it counts toward the seat cap. The chapter inbox always gets the order notice. With `sendEmail: true` the buyer also gets a receipt email (PDF receipt attached), with a blind copy to the chapter inbox. Optional `receivedOn` (YYYY-MM-DD, today in Green Bay if blank) is the date the check or cash came in. |
 | `GET /api/tickets/receipt?id=` | Board only: PDF receipt of purchase for a paid order (buyer, packages, ticket numbers, amount, how and when it was paid). No check payee or mailing address is printed. |
 | `POST /api/tickets/receipt` | Board only: `{ id, email }` emails the receipt with the PDF attached, blind copy to the chapter inbox. Saves the email on the order if it had none, and logs each send on the order (`receipts`). |
+| `POST /api/tickets/cancel` | Board only: `{ id, reason }` cancels a check, cash, in-person or comp order recorded on the board page (a test, a typo, a bounced check). Frees its seats, drops it from totals, CSV, check-in and envelope lists; ticket numbers are not reused. Emails a note to the chapter inbox, not the buyer. Online orders are refunded in Square instead. |
 
 ## Banquet tickets
 

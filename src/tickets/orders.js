@@ -124,6 +124,20 @@ export async function markRefunded(store, orderId, { refundedCents, now = Date.n
 }
 
 /**
+ * Cancels a board-recorded order (a mistake, a test, a bounced check): frees its seats and
+ * drops it from the totals and lists. Its ticket numbers are never reused. Online orders
+ * are refunded in Square instead, which frees their seats through the webhook.
+ */
+export async function cancelBoardOrder(store, orderId, { now = Date.now(), by = '', reason = '' } = {}) {
+  const order = await store.getOrder(orderId);
+  if (!order || order.status !== 'paid') return { order, cancelled: false };
+  await withInventory(store, (doc) => { doc.seatsSold = Math.max(0, doc.seatsSold - order.seats); });
+  Object.assign(order, { status: 'cancelled', cancelledAt: new Date(now).toISOString(), ...(by ? { cancelledBy: by } : {}), ...(reason ? { cancelReason: reason } : {}) });
+  await store.putOrder(order);
+  return { order, cancelled: true };
+}
+
+/**
  * Online orders whose checkout was started but never paid, and whose seat hold has run out.
  * Normally the next checkout closes these, but a hold can also be dropped by a board order
  * (or simply sit there when nobody else orders), so the board roster sweeps them too.

@@ -7,9 +7,9 @@ import { tableStore } from './store.js';
 import { squareClient, validSignature } from './square.js';
 import {
   SoldOut, newOrderId, holdSeats, setHoldLink, releaseHold, confirmPaid, markRefunded, markExpired,
-  staleCheckouts, seatsLeft, ticketPrefix, parseGuests, ticketsFor, rosterCsv, summary
+  staleCheckouts, cancelBoardOrder, seatsLeft, ticketPrefix, parseGuests, ticketsFor, rosterCsv, summary
 } from './orders.js';
-import { confirmationEmail, chapterNotice } from './email.js';
+import { confirmationEmail, chapterNotice, cancelNotice } from './email.js';
 import { receiptPdf, receiptFileName, isOffline } from './receipt.js';
 
 const MANUAL_SOURCES = ['check', 'cash', 'comp', 'square-in-person'];
@@ -489,5 +489,38 @@ export function receiptHandler(o = {}) {
     logReceipt(order, to, d.now());
     await store.putOrder(order).catch((e) => context?.warn?.('receipt log failed', e.message));
     return reply(200, { emailed: true, to, receipts: order.receipts, email: order.buyer.email });
+  };
+}
+
+// POST /api/tickets/cancel { id, reason }  (board only) cancels a check, cash, in-person or
+// comp order recorded on the board page: frees its seats and takes it off the totals, the
+// check-in list and the envelope list. Ticket numbers are not reused. The chapter inbox gets
+// a note. The buyer is not emailed. Online orders are refunded in Square instead.
+export function cancelOrderHandler(o = {}) {
+  const d = deps(o);
+  return async (req, context) => {
+    const { env } = d;
+    if (!env.TICKETS_STORAGE_CONNECTION && !o.store) return reply(503, { error: 'Ticket storage is not set up yet.' });
+    if (!sameOrigin(req.headers.get('origin'), env.PUBLIC_ORIGIN)) return reply(403, { error: 'Request not allowed.' });
+    const catalog = value(d.catalog);
+    const access = await boardAccess(req, env, d.request, d.now(), catalog.helpers);
+    if (!access.ok) return denied(access);
+    let id, reason;
+    try {
+      const body = await readJson(req, 4096);
+      id = String(body.id ?? '');
+      reason = line(body.reason, 'Reason', 200);
+    } catch (error) {
+      return reply(400, { error: error instanceof SyntaxError ? 'Send the cancel form.' : error.message });
+    }
+    if (!/^[A-Za-z0-9_-]{16}$/.test(id)) return reply(404, { error: 'Order not found.' });
+    const store = value(d.store);
+    const found = await store.getOrder(id);
+    if (!found) return reply(404, { error: 'Order not found.' });
+    if (!MANUAL_SOURCES.includes(found.source)) return reply(409, { error: 'Online orders are cancelled by refunding them in Square. The seats free up once the refund goes through.' });
+    if (found.status !== 'paid') return reply(409, { error: `This order is already ${found.status}.` });
+    const { order } = await cancelBoardOrder(store, id, { now: d.now(), by: access.login || (access.editor ? 'site editor' : ''), reason });
+    if (mailReady(env) && env.CONTACT_INBOX) await mail(d, { recipients: { to: [{ address: env.CONTACT_INBOX }] }, content: cancelNotice(order, ticketPrefix(catalog.date)) }, context);
+    return reply(200, { cancelled: true, order: { id: order.id, status: order.status, cancelledAt: order.cancelledAt } });
   };
 }

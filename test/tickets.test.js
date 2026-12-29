@@ -5,7 +5,7 @@ import { buildCatalog, priceOrder, salesOpen, addFeeCoverage, feeCoverageCents }
 import { memoryStore } from '../src/tickets/store.js';
 import { holdSeats, confirmPaid, markRefunded, ticketsFor, rosterCsv, SoldOut, ticketPrefix } from '../src/tickets/orders.js';
 import { validSignature } from '../src/tickets/square.js';
-import { availabilityHandler, checkoutHandler, webhookHandler, orderStatusHandler, rosterHandler, manualOrderHandler, receiptHandler } from '../src/tickets/handlers.js';
+import { availabilityHandler, checkoutHandler, webhookHandler, orderStatusHandler, rosterHandler, manualOrderHandler, receiptHandler, cancelOrderHandler } from '../src/tickets/handlers.js';
 import { receiptPdf, receivedDate } from '../src/tickets/receipt.js';
 
 const banquet = {
@@ -602,4 +602,47 @@ test('receipt PDFs run onto more pages for big orders and use the recorded day a
   assert.match(text, /\/Count 2/);
   assert.match(text, /Page 2 of 2/);
   assert.match(text, /\(WFT27-040\)/);
+});
+
+test('board orders can be cancelled: seats freed, off the totals, numbers not reused; online orders refuse', async () => {
+  const store = memoryStore();
+  const sent = [];
+  const opts = { env, catalog, store, request: turnstileOk, now: () => NOW, send: async (m) => { sent.push(m); } };
+  const manual = (body) => manualOrderHandler(opts)(new Request('https://chapter.example/api/tickets/manual', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN, 'X-GitHub-Token': 'board' }, body: JSON.stringify(body)
+  }));
+  const cancel = (body, token = 'board', origin = env.PUBLIC_ORIGIN) => cancelOrderHandler(opts)(new Request('https://chapter.example/api/tickets/cancel', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin, 'X-GitHub-Token': token }, body: JSON.stringify(body)
+  }));
+  const test1 = await manual({ source: 'check', checkNumber: '1', buyer: { name: 'Test Order' }, items: { individual: 2, 'gun-board': 1 } });
+  const keep = await manual({ source: 'cash', buyer: { name: 'Real Buyer' }, items: { individual: 1 } });
+  assert.equal(store.inventory.seatsSold, 3);
+  sent.length = 0;
+
+  assert.equal((await cancel({ id: test1.jsonBody.order.id }, 'board', 'https://evil.example')).status, 403);
+  const res = await cancel({ id: test1.jsonBody.order.id, reason: 'Test order' });
+  assert.equal(res.status, 200, JSON.stringify(res.jsonBody));
+  assert.equal(store.inventory.seatsSold, 1);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].recipients.to, [{ address: 'board@chapter.example' }]);
+  assert.match(sent[0].content.subject, /Banquet order cancelled: Test Order, 2 seats, \$250/);
+  assert.match(sent[0].content.plainText, /WFT27-001 to WFT27-002/);
+  assert.match(sent[0].content.plainText, /Reason: Test order/);
+  assert.equal((await cancel({ id: test1.jsonBody.order.id })).status, 409); // only once
+
+  const roster = await rosterHandler(opts)(new Request('https://chapter.example/api/tickets/roster', { headers: { 'X-GitHub-Token': 'board' } }));
+  assert.deepEqual(roster.jsonBody.orders.map((x) => x.buyer.name), ['Real Buyer']);
+  assert.equal(roster.jsonBody.summary.revenueCents, 7500);
+  assert.equal(roster.jsonBody.summary.byPackage['Gun Board Pre-Purchase Package'], undefined);
+  assert.doesNotMatch(rosterCsv(await store.listOrders(), 'WFT27'), /Test Order/);
+
+  // The next order gets new numbers; the cancelled ones are not reused.
+  const next = await manual({ source: 'cash', buyer: { name: 'Later Buyer' }, items: { individual: 1 } });
+  assert.equal(next.jsonBody.order.tickets[0].number, 'WFT27-004');
+  assert.equal(keep.jsonBody.order.tickets[0].number, 'WFT27-003');
+
+  // Online orders are refunded in Square, not cancelled here.
+  await store.putOrder({ ...(await store.getOrder(keep.jsonBody.order.id)), id: 'ONLINEorder00001', source: 'online' });
+  assert.match((await cancel({ id: 'ONLINEorder00001' })).jsonBody.error, /refunding them in Square/);
+  assert.equal((await cancel({ id: 'ONLINEorder00001' }, '')).status, 401);
 });
