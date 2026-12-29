@@ -78,6 +78,7 @@ export function chapterNotice(order, prefix) {
       ...tickets.map((t) => `${t.number}  ${t.guest}`),
       order.notes && `\nNotes: ${order.notes}`,
       '',
+      `Order ${order.id}`,
       'The full roster is at /admin/tickets/ on the website.'
     ].filter((x) => x !== '' ? Boolean(x) : true).join('\n')
   };
