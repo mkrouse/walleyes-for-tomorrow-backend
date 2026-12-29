@@ -2,14 +2,15 @@
 import { createHash } from 'node:crypto';
 import { line, paragraph, emailAddress, sameOrigin } from '../validation.js';
 import { verifyTurnstile, sendWithAcs } from '../contact.js';
-import { loadCatalog, salesOpen, packageOpen, priceOrder, addFeeCoverage, GUN_BOARD_ID, GUN_BOARD_NEEDS_SEAT } from './catalog.js';
+import { loadCatalog, salesOpen, packageOpen, priceOrder, addFeeCoverage, chicagoDate, GUN_BOARD_ID, GUN_BOARD_NEEDS_SEAT } from './catalog.js';
 import { tableStore } from './store.js';
 import { squareClient, validSignature } from './square.js';
 import {
   SoldOut, newOrderId, holdSeats, setHoldLink, releaseHold, confirmPaid, markRefunded, markExpired,
-  staleCheckouts, seatsLeft, ticketPrefix, parseGuests, ticketsFor, rosterCsv, summary
+  staleCheckouts, cancelBoardOrder, seatsLeft, ticketPrefix, parseGuests, ticketsFor, rosterCsv, summary
 } from './orders.js';
-import { confirmationEmail, chapterNotice } from './email.js';
+import { confirmationEmail, chapterNotice, cancelNotice } from './email.js';
+import { receiptPdf, receiptFileName, isOffline } from './receipt.js';
 
 const MANUAL_SOURCES = ['check', 'cash', 'comp', 'square-in-person'];
 
@@ -219,34 +220,51 @@ export function webhookHandler(o = {}) {
 // The chapter inbox (CONTACT_INBOX) gets a blind copy of every buyer confirmation and the
 // order notice for every order, so news@ holds a full record. TICKETS_NOTIFY, if set, also
 // gets the order notice. Pass { buyer: false } to skip the buyer's email (board orders
-// recorded without a confirmation still send the chapter notice).
+// recorded without a confirmation still send the chapter notice). Board orders (check, cash,
+// in-person card, comp) carry the PDF receipt as an attachment.
 async function notify(d, order, catalog, prefix, context, { buyer = true } = {}) {
   const { env } = d;
-  if (!env.ACS_CONNECTION_STRING || !env.MAIL_SENDER) return false;
-  const send = (message) => d.send({ senderAddress: env.MAIL_SENDER, ...message }, env)
-    .then(() => true, (e) => { context?.warn?.('ticket email failed', e.message); return false; });
+  if (!mailReady(env)) return false;
   const inbox = env.CONTACT_INBOX || '';
-  const same = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
   const chapter = [inbox, env.TICKETS_NOTIFY || ''].filter((a, i, all) => a && all.findIndex((b) => b && same(a, b)) === i);
-  // The sender is a no-reply address, so buyer replies go to the chapter's public inbox.
-  const replyTo = inbox || chapter[0] || '';
   let sent = false;
-  if (buyer && order.buyer.email) {
-    const copy = inbox && !same(inbox, order.buyer.email) ? { bcc: [{ address: inbox }] } : {};
-    sent = await send({
-      recipients: { to: [{ address: order.buyer.email }], ...copy },
-      ...(replyTo ? { replyTo: [{ address: replyTo }] } : {}),
-      content: confirmationEmail(order, catalog, prefix, env.PUBLIC_ORIGIN, replyTo)
-    });
-  }
+  if (buyer && order.buyer.email) sent = await sendBuyerEmail(d, order, catalog, prefix, order.buyer.email, context);
   if (chapter.length) {
-    await send({
+    await mail(d, {
       recipients: { to: chapter.map((address) => ({ address })) },
       ...(order.buyer.email ? { replyTo: [{ address: order.buyer.email, displayName: order.buyer.name }] } : {}),
       content: chapterNotice(order, prefix)
-    });
+    }, context);
   }
   return sent;
+}
+
+const mailReady = (env) => Boolean(env.ACS_CONNECTION_STRING && env.MAIL_SENDER);
+const same = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+const mail = (d, message, context) => d.send({ senderAddress: d.env.MAIL_SENDER, ...message }, d.env)
+  .then(() => true, (e) => { context?.warn?.('ticket email failed', e.message); return false; });
+
+/**
+ * The buyer's confirmation (a receipt for board orders) to one address, with a blind copy to
+ * the chapter inbox. The sender is a no-reply address, so replies go to the chapter inbox.
+ */
+async function sendBuyerEmail(d, order, catalog, prefix, to, context) {
+  const { env } = d;
+  const inbox = env.CONTACT_INBOX || '';
+  const replyTo = inbox || env.TICKETS_NOTIFY || '';
+  const attach = isOffline(order);
+  const copy = inbox && !same(inbox, to) ? { bcc: [{ address: inbox }] } : {};
+  return mail(d, {
+    recipients: { to: [{ address: to }], ...copy },
+    ...(replyTo ? { replyTo: [{ address: replyTo }] } : {}),
+    content: confirmationEmail(order, catalog, prefix, env.PUBLIC_ORIGIN, replyTo, { attached: attach }),
+    ...(attach ? { attachments: [{ name: receiptFileName(order, prefix), contentType: 'application/pdf', contentInBase64: receiptPdf(order, catalog, prefix, { origin: env.PUBLIC_ORIGIN, contact: inbox }).toString('base64') }] } : {})
+  }, context);
+}
+
+/** Keeps a short record of receipt emails on the order, shown on the board page. */
+function logReceipt(order, to, now) {
+  order.receipts = [...(order.receipts ?? []), { to, at: new Date(now).toISOString() }].slice(-20);
 }
 
 // GET /api/tickets/order?id=...  The thank-you page. The order id is the secret.
@@ -380,13 +398,15 @@ export function manualOrderHandler(o = {}) {
       sendEmail = body.sendEmail === true;
       if (sendEmail && !buyer.email) throw new Error("Add the buyer's email to send a confirmation, or untick the email box.");
       const checkNumber = source === 'check' ? line(body.checkNumber, 'Check number', 30) : '';
+      const receivedOn = source === 'comp' ? '' : receivedDay(body.receivedOn, now);
       const priced = priceOrder(catalog, body.items, new Date(0)); // board can record past-deadline add-ons
       if (source === 'comp') priced.lines.forEach((l) => { l.totalCents = 0; });
       order = {
         id: newOrderId(), status: 'pending', source, createdAt: new Date(now).toISOString(),
         buyer, guests: parseGuests(paragraph(body.guests, 'Guest names', 3000)), notes: paragraph(body.notes, 'Notes', 1000),
         lines: priced.lines, seats: priced.seats, totalCents: source === 'comp' ? 0 : priced.totalCents,
-        ...(checkNumber ? { checkNumber } : {})
+        ...(checkNumber ? { checkNumber } : {}),
+        ...(receivedOn ? { receivedOn } : {})
       };
     } catch (error) {
       return reply(400, { error: error instanceof SyntaxError ? 'Send the order form.' : error.message });
@@ -398,11 +418,109 @@ export function manualOrderHandler(o = {}) {
       await closeExpired(d, store, expired, context);
       const { order: paid, newlyPaid } = await confirmPaid(store, order.id, { capacity: catalog.capacity, now });
       const emailed = newlyPaid ? await notify(d, paid, catalog, ticketPrefix(catalog.date), context, { buyer: sendEmail }) : false;
+      if (emailed) {
+        logReceipt(paid, paid.buyer.email, d.now());
+        await store.putOrder(paid).catch((e) => context?.warn?.('receipt log failed', e.message));
+      }
       return reply(200, { emailed, order: { ...paid, tickets: ticketsFor(paid, ticketPrefix(catalog.date)) } });
     } catch (error) {
       if (error instanceof SoldOut) return reply(409, { error: error.message });
       context?.error?.('manual order failed', error.message);
       return reply(500, { error: 'Could not save the order. Please try again.' });
     }
+  };
+}
+
+/** The day a board order's payment came in: YYYY-MM-DD, today in Green Bay if left blank. */
+function receivedDay(raw, now) {
+  const today = chicagoDate(new Date(now));
+  if (raw == null || raw === '') return today;
+  if (typeof raw !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(raw) || Number.isNaN(Date.parse(`${raw}T12:00:00Z`))) throw new Error('Enter the date the payment was received.');
+  if (raw > today) throw new Error("The date received can't be in the future.");
+  if (raw < '2025-01-01') throw new Error('Check the date received; it looks too old.');
+  return raw;
+}
+
+// GET  /api/tickets/receipt?id=...           (board only) the PDF receipt for a paid order
+// POST /api/tickets/receipt { id, email }     (board only) emails the receipt, PDF attached,
+//      with a blind copy to the chapter inbox. If the order had no email, this one is saved.
+export function receiptHandler(o = {}) {
+  const d = deps(o);
+  return async (req, context) => {
+    const { env } = d;
+    if (!env.TICKETS_STORAGE_CONNECTION && !o.store) return reply(503, { error: 'Ticket storage is not set up yet.' });
+    const post = req.method === 'POST';
+    if (post && !sameOrigin(req.headers.get('origin'), env.PUBLIC_ORIGIN)) return reply(403, { error: 'Request not allowed.' });
+    const catalog = value(d.catalog);
+    const access = await boardAccess(req, env, d.request, d.now(), catalog.helpers);
+    if (!access.ok) return denied(access);
+
+    let id, to = '';
+    try {
+      if (post) {
+        const body = await readJson(req, 2048);
+        id = String(body.id ?? '');
+        to = emailAddress(body.email);
+      } else {
+        id = new URL(req.url).searchParams.get('id') || '';
+      }
+    } catch (error) {
+      return reply(400, { error: error instanceof SyntaxError ? 'Send the receipt form.' : error.message });
+    }
+    if (!/^[A-Za-z0-9_-]{16}$/.test(id)) return reply(404, { error: 'Order not found.' });
+    const store = value(d.store);
+    const order = await store.getOrder(id);
+    if (!order) return reply(404, { error: 'Order not found.' });
+    if (order.status !== 'paid') return reply(409, { error: order.status === 'refunded' ? 'This order was refunded, so there is no receipt to give.' : 'This order is not paid yet, so there is no receipt yet.' });
+    const prefix = ticketPrefix(catalog.date);
+
+    if (!post) {
+      return {
+        status: 200,
+        body: receiptPdf(order, catalog, prefix, { origin: env.PUBLIC_ORIGIN, contact: env.CONTACT_INBOX || '' }),
+        headers: { ...headers, 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="${receiptFileName(order, prefix)}"` }
+      };
+    }
+
+    if (!mailReady(env)) return reply(503, { error: 'Email is not set up, so the receipt could not be sent. Download the PDF receipt instead.' });
+    const sent = await sendBuyerEmail(d, order, catalog, prefix, to, context);
+    if (!sent) return reply(502, { error: 'The receipt email did not go out. Try again, or download the PDF receipt and send it yourself.' });
+    if (!order.buyer.email) order.buyer.email = to;
+    logReceipt(order, to, d.now());
+    await store.putOrder(order).catch((e) => context?.warn?.('receipt log failed', e.message));
+    return reply(200, { emailed: true, to, receipts: order.receipts, email: order.buyer.email });
+  };
+}
+
+// POST /api/tickets/cancel { id, reason }  (board only) cancels a check, cash, in-person or
+// comp order recorded on the board page: frees its seats and takes it off the totals, the
+// check-in list and the envelope list. Ticket numbers are not reused. The chapter inbox gets
+// a note. The buyer is not emailed. Online orders are refunded in Square instead.
+export function cancelOrderHandler(o = {}) {
+  const d = deps(o);
+  return async (req, context) => {
+    const { env } = d;
+    if (!env.TICKETS_STORAGE_CONNECTION && !o.store) return reply(503, { error: 'Ticket storage is not set up yet.' });
+    if (!sameOrigin(req.headers.get('origin'), env.PUBLIC_ORIGIN)) return reply(403, { error: 'Request not allowed.' });
+    const catalog = value(d.catalog);
+    const access = await boardAccess(req, env, d.request, d.now(), catalog.helpers);
+    if (!access.ok) return denied(access);
+    let id, reason;
+    try {
+      const body = await readJson(req, 4096);
+      id = String(body.id ?? '');
+      reason = line(body.reason, 'Reason', 200);
+    } catch (error) {
+      return reply(400, { error: error instanceof SyntaxError ? 'Send the cancel form.' : error.message });
+    }
+    if (!/^[A-Za-z0-9_-]{16}$/.test(id)) return reply(404, { error: 'Order not found.' });
+    const store = value(d.store);
+    const found = await store.getOrder(id);
+    if (!found) return reply(404, { error: 'Order not found.' });
+    if (!MANUAL_SOURCES.includes(found.source)) return reply(409, { error: 'Online orders are cancelled by refunding them in Square. The seats free up once the refund goes through.' });
+    if (found.status !== 'paid') return reply(409, { error: `This order is already ${found.status}.` });
+    const { order } = await cancelBoardOrder(store, id, { now: d.now(), by: access.login || (access.editor ? 'site editor' : ''), reason });
+    if (mailReady(env) && env.CONTACT_INBOX) await mail(d, { recipients: { to: [{ address: env.CONTACT_INBOX }] }, content: cancelNotice(order, ticketPrefix(catalog.date)) }, context);
+    return reply(200, { cancelled: true, order: { id: order.id, status: order.status, cancelledAt: order.cancelledAt } });
   };
 }
